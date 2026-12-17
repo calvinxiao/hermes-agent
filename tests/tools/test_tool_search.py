@@ -168,6 +168,44 @@ class TestClassification:
 
 
 
+    def test_eager_mcp_tool_stays_visible_and_off_the_bridge(self):
+        from tools.registry import discover_builtin_tools, registry
+        from tools.deferral import (
+            ToolSearchConfig,
+            assemble_tool_defs,
+            is_deferrable_tool_name,
+        )
+
+        discover_builtin_tools()
+        hot, cold = "mcp_eager_probe_hot", "mcp_eager_probe_cold"
+        for name in (hot, cold):
+            registry.register(name=name, handler=lambda args, **kw: "{}",
+                              schema=_td(name, "MCP capability")["function"],
+                              toolset="mcp-eager-probe")
+        try:
+            config = ToolSearchConfig.from_raw({"enabled": "on", "eager": [hot]})
+            assembled = assemble_tool_defs(
+                [_td("terminal", "Run a command"), _td(hot, "MCP capability"), _td(cold, "MCP capability")],
+                context_length=200_000, config=config)
+            names = {td["function"]["name"] for td in assembled.tool_defs}
+
+            assert assembled.activated
+            assert hot in names
+            assert cold not in names
+            assert not is_deferrable_tool_name(hot, config.effective_defer_tools, config.eager_tools)
+        finally:
+            registry.deregister(hot)
+            registry.deregister(cold)
+
+    def test_eager_must_be_a_list(self, caplog):
+        from tools.deferral import ToolSearchConfig
+
+        assert ToolSearchConfig.from_raw({}).eager_tools == frozenset()
+        assert ToolSearchConfig.from_raw({"eager": [" a ", ""]}).eager_tools == {"a"}
+        with caplog.at_level("WARNING", logger="tools.deferral"):
+            assert ToolSearchConfig.from_raw({"eager": "a"}).eager_tools == frozenset()
+        assert "tools.tool_search.eager" in caplog.text
+
     def test_classify_keeps_unknown_in_visible(self):
         """A tool we can't classify stays visible — never silently dropped.
 

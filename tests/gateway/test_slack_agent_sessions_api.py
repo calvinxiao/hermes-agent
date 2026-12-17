@@ -1,5 +1,6 @@
 """Slack adapter routing onto the slack-sdk Agent Sessions API (agents.sessions.*)."""
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -40,10 +41,11 @@ class TestAgentSessionsApiRouting:
         a._app.client.agents_sessions_setStatus = AsyncMock()
         a._app.client.assistant_threads_setStatus = AsyncMock()
         await a.send_typing("C123", metadata={"thread_id": "parent_ts"})
+        # agents.sessions.setStatus takes a lifecycle enum, not the legacy free text.
         a._app.client.agents_sessions_setStatus.assert_called_once_with(
             channel_id="C123",
             thread_ts="parent_ts",
-            status="is thinking...",
+            status="processing",
         )
         a._app.client.assistant_threads_setStatus.assert_not_called()
 
@@ -57,12 +59,73 @@ class TestAgentSessionsApiRouting:
         await a.send_typing("C123", metadata={"thread_id": "parent_ts"})
         a._app.client.agents_sessions_setStatus.reset_mock()
         await a.stop_typing("C123", metadata={"thread_id": "parent_ts"})
+        # The legacy empty-string clear is invalid_arguments here, and processing does not
+        # clear on reply; only "active" ends the spinner.
         a._app.client.agents_sessions_setStatus.assert_called_once_with(
             channel_id="C123",
             thread_ts="parent_ts",
-            status="",
+            status="active",
         )
         a._app.client.assistant_threads_setStatus.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_processing_refresh_is_deduplicated_until_the_session_timeout_nears(self, monkeypatch):
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._app.client.agents_sessions_setStatus = AsyncMock()
+        now = [1000.0]
+        monkeypatch.setattr(_slack_mod.time, "monotonic", lambda: now[0])
+        metadata = {"thread_id": "parent_ts"}
+
+        await a.send_typing("C123", metadata=metadata)
+        now[0] += 2  # _keep_typing refresh tick
+        await a.send_typing("C123", metadata=metadata)
+        assert a._app.client.agents_sessions_setStatus.await_count == 1
+
+        now[0] += _slack_mod.SlackAdapter._SESSION_PROCESSING_REFRESH_SECONDS
+        await a.send_typing("C123", metadata=metadata)
+        assert a._app.client.agents_sessions_setStatus.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_failed_processing_is_retried_on_the_next_refresh(self):
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._app.client.agents_sessions_setStatus = AsyncMock(side_effect=[RuntimeError("ratelimited"), None])
+        metadata = {"thread_id": "parent_ts"}
+
+        await a.send_typing("C123", metadata=metadata)
+        await a.send_typing("C123", metadata=metadata)
+
+        assert a._app.client.agents_sessions_setStatus.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_status_failure_warns_once_per_error(self, caplog):
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._app.client.agents_sessions_setStatus = AsyncMock(side_effect=RuntimeError("invalid_arguments"))
+
+        with caplog.at_level(logging.DEBUG, logger=_slack_mod.logger.name):
+            await a.send_typing("C123", metadata={"thread_id": "t1"})
+            await a.send_typing("C123", metadata={"thread_id": "t2"})
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING and "setStatus" in r.getMessage()]
+        assert len(warnings) == 1
+        assert "invalid_arguments" in warnings[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_disconnect_ends_sessions_still_processing(self):
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        client = a._app.client
+        client.agents_sessions_setStatus = AsyncMock()
+        await a.send_typing("C123", metadata={"thread_id": "parent_ts"})
+        client.agents_sessions_setStatus.reset_mock()
+
+        await a.disconnect()
+
+        client.agents_sessions_setStatus.assert_awaited_once_with(
+            channel_id="C123", thread_ts="parent_ts", status="active")
+        assert a._active_status_threads == {}
 
     @pytest.mark.asyncio
     async def test_thread_title_uses_agents_sessions_rename(self):

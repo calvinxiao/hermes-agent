@@ -89,6 +89,9 @@ _ALWAYS_BLOCKED_NETWORKS = tuple(ipaddress.ip_network(n) for n in ("169.254.0.0/
 # Exact HTTPS hostnames allowed to resolve to private/benchmark-space IPs
 # (QQ media legitimately resolves to 198.18.0.0/15 behind local proxy infra).
 _TRUSTED_PRIVATE_IP_HOSTS = frozenset({"multimedia.nt.qq.com.cn"})
+_PRIVATE_HOST_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
 _MAX_SSRF_CONNECT_IPS = 8
 
 # 100.64.0.0/10 (CGNAT, RFC 6598) is neither is_private nor is_global in
@@ -517,12 +520,30 @@ def _allows_private_ip_resolution(hostname: str, scheme: str) -> bool:
     return scheme == "https" and hostname in _TRUSTED_PRIVATE_IP_HOSTS
 
 
-def _resolved_ip_block_reason(ip: _IPAddress, allow_private: bool) -> Optional[str]:
+def _configured_private_host(hostname: str, scheme: str) -> bool:
+    if scheme != "https" or not re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*", hostname):
+        return False
+    try:
+        if _managed_allow_private_urls() is False:
+            return False
+        security = _policy_config().get("security")
+        hosts = security.get("trusted_private_ip_hosts") if isinstance(security, dict) else None
+    except (ImportError, OSError, ValueError):
+        return False
+    return isinstance(hosts, list) and any(
+        isinstance(host, str) and _normalize_hostname(host) == hostname for host in hosts
+    )
+
+
+def _resolved_ip_block_reason(ip: _IPAddress, allow_private: bool, hostname: str, scheme: str) -> Optional[str]:
     """Why a resolved answer must be rejected, or None if it may be dialed. The metadata floor
     ignores ``allow_private``; ordinary private/internal classes are blocked only when it is False."""
     if _is_always_blocked_ip(ip):
         return "cloud metadata address"
     if not allow_private and _is_blocked_ip(ip) and not _is_declared_fake_ip(ip):
+        address = _embedded_ipv4(ip)
+        if any(address in net for net in _PRIVATE_HOST_NETWORKS) and _configured_private_host(hostname, scheme):
+            return None
         return "private/internal address"
     return None
 
@@ -571,7 +592,7 @@ def is_safe_url(url: str) -> bool:
             if ip is None:
                 logger.warning("Blocked request — unparseable IP address %r for hostname %s", raw, hostname)
                 return False
-            reason = _resolved_ip_block_reason(ip, allow_private)
+            reason = _resolved_ip_block_reason(ip, allow_private, hostname, scheme)
             if reason is not None:
                 logger.warning("Blocked request to %s: %s -> %s", reason, hostname, ip_str)
                 return False
@@ -617,7 +638,7 @@ def _resolved_http_connect_ips(host: str, port: int, scheme: str, *, public_only
             ) from ValueError(f"{ip_str!r} does not appear to be an IPv4 or IPv6 address")
         if public_only and any(_is_blocked_ip(addr) or not addr.is_global for addr in _floor_ipv4_readings(ip)):
             raise SSRFConnectionBlocked("File transfers require public addresses")
-        reason = _resolved_ip_block_reason(ip, allow_private)
+        reason = _resolved_ip_block_reason(ip, allow_private, hostname, scheme)
         if reason is not None:
             raise SSRFConnectionBlocked(f"Blocked request to {reason} during connect: {hostname} -> {ip_str}")
         if ip_str not in safe_ips and len(safe_ips) < _MAX_SSRF_CONNECT_IPS:

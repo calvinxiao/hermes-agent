@@ -84,6 +84,7 @@ concurrency:
 jobs:
   os-tests:
     name: ${{ matrix.name }}
+    if: github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout || 30 }}
     strategy:
@@ -470,7 +471,7 @@ jobs:
     # Windows race that passes on retry is still a race. Tracked Windows bugs are strict
     # xfails (per-file KNOWN tables), so a fix turns this job red until the entry goes.
     name: Windows E2E (real processes)
-    if: inputs.e2e
+    if: inputs.e2e && github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     # Seven files, six at a time, each spawning process trees; on the 4-vCPU image the
     # suite step took 153-171 s (job 4.7-5.6 min), on 32 cores 124 s (job 3.1 min). 8 cores
     # measured as fast as 32 (job 3.4 vs 3.45 min).

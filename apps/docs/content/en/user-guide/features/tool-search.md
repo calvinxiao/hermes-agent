@@ -124,6 +124,7 @@ tools:
       - text_to_speech
       - manage_connections
       - manage_catalog
+    eager: []           # tools that always stay visible, MCP tools included
 ```
 
 The default `defer` list also includes the selected desktop GUI helpers listed
@@ -139,6 +140,7 @@ shipped curated set; the runtime fallback uses the same value.
 | `listing` | `auto` | Embed a skills-style manifest of every deferred tool (name + first sentence of its description, ≤60 chars, grouped by MCP server) in the `tool_search` bridge description. `auto` includes it when it fits the budget (falling back to names-only, then to the tier-2 server summary); `on`/`off` force either way. |
 | `listing_max_tokens` | `4000` | Absolute cap on the embedded listing, regardless of context size. Range 200–60000. Large catalogs degrade to names-only or per-server summaries, keeping full schemas available through search. |
 | `defer` | Curated list | Tool names replaced by the bridge by default. The list may include cold built-in tools as well as MCP/plugin tools; an explicit list replaces it, and `[]` disables deferral for every tool. |
+| `eager` | `[]` | Tool names that always stay in the model-visible array, MCP and plugin tools included. Use it for the few deferred tools the model calls in most sessions: each one costs its schema on every request, but saves a `tool_describe` round trip whenever the model first reaches for it. Wins over `defer`. |
 
 Per-call array caps are internal safety bounds, not configuration. Over-cap
 calls return an error so the model can retry with a smaller batch.

@@ -58,7 +58,7 @@ def _load_usage() -> dict[str, dict[str, Any]]:
         return load_usage()
     except Exception:
         try:
-            return json.loads((get_hermes_home() / "skills" / ".usage.json").read_text(encoding="utf-8-sig"))
+            return json.loads((get_hermes_home() / ".skill-usage.json").read_text(encoding="utf-8-sig"))
         except Exception:
             return {}
 

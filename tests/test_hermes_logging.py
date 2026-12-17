@@ -2,6 +2,7 @@
 import errno
 import importlib.util
 import io
+import json
 import logging
 import os
 import stat
@@ -1342,3 +1343,55 @@ def test_strict_url_pass_covers_absolute_urls_on_every_log_line():
     for name in ("aiohttp.access", "gateway.run"):
         formatted = fmt.format(logging.LogRecord(name, logging.INFO, __file__, 1, line, None, None))
         assert formatted == "open https://example.com/magic?token=*** to continue", name
+
+
+# AfterShip fork (FORK.md intent #6): GCP structured stderr logging.
+class TestGCPStructuredStream:
+    def test_formatter_uses_cloud_logging_fields(self):
+        formatter = hermes_logging.GCPStructuredLogFormatter()
+        record = logging.LogRecord(
+            "gateway.run", logging.WARNING, __file__, 1, "connection lost", (), None,
+        )
+        record.session_tag = " [session-123]"
+
+        payload = json.loads(formatter.format(record))
+
+        assert payload["severity"] == "WARNING"
+        assert payload["message"] == "connection lost"
+        assert payload["logger"] == "gateway.run"
+        assert payload["session_id"] == "session-123"
+        assert payload["time"].endswith("Z")
+
+    def test_gcp_json_keeps_file_handlers(self, hermes_home, monkeypatch):
+        import hermes_yaml as yaml
+
+        (hermes_home / "config.yaml").write_text(
+            yaml.safe_dump({"logging": {"format": "gcp_json"}})
+        )
+        stream = io.StringIO()
+        monkeypatch.setattr(hermes_logging.sys, "stderr", stream)
+
+        hermes_logging.setup_logging(hermes_home=hermes_home)
+        logging.getLogger("test.gcp").info("streamed message")
+        hermes_logging.flush_log_queue()
+
+        payload = json.loads(stream.getvalue().strip())
+        assert payload["severity"] == "INFO"
+        assert payload["message"] == "streamed message"
+        assert (hermes_home / "logs" / "agent.log").exists()
+
+    def test_file_enabled_false_skips_file_handlers(self, hermes_home, monkeypatch):
+        import hermes_yaml as yaml
+
+        (hermes_home / "config.yaml").write_text(
+            yaml.safe_dump({"logging": {"format": "gcp_json", "file_enabled": False}})
+        )
+        stream = io.StringIO()
+        monkeypatch.setattr(hermes_logging.sys, "stderr", stream)
+
+        hermes_logging.setup_logging(hermes_home=hermes_home)
+        logging.getLogger("test.gcp").info("streamed without files")
+
+        assert list(hermes_logging._queued_file_handlers) == []
+        assert not (hermes_home / "logs").exists()
+        assert json.loads(stream.getvalue().strip())["message"] == "streamed without files"

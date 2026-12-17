@@ -20,7 +20,7 @@ import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 from hermes_constants import get_hermes_home
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
@@ -98,6 +98,10 @@ class EnvironmentConnectionError(RuntimeError):
     nonzero. Subclassing RuntimeError keeps every ``except RuntimeError`` catcher working.
     ``terminal_tool`` turns this into a structured ``status: "degraded"`` result; the failed
     backend is never cached, so a later call retries from scratch."""
+
+    # The backend that failed, when the catcher knows it; eviction then spares an env
+    # that a concurrent call has already rebuilt under the same key.
+    env: Any = None
 
     def __init__(self, reason: str, *, retry_hint: str = ""):
         super().__init__(reason)
@@ -491,9 +495,13 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         byte-exact hash, so a process substitution re-emits the body minus that last character.
         Redirections apply left to right, so the substitution inherits the heredoc as its stdin;
         the heredoc stays outside ``<( )`` because bash 3.2 mis-parses bodies inside it. ``|| :``
-        keeps an inherited ``set -e`` from killing the reader on read's EOF status."""
+        keeps an inherited ``set -e`` from killing the reader on read's EOF status.
+
+        The delimiter is double-quoted (AfterShip fork, FORK.md intent #4): quoting it in any
+        form keeps the body literal, and the fork found single quotes mangled by the escaping
+        around ``_wrap_command``'s ``eval '...'``, leaving write_file with an empty file."""
         delimiter = f"HERMES_STDIN_{uuid.uuid4().hex[:12]}"
-        return (f"{{\n{command}\n}} << '{delimiter}' < <(IFS= read -r -d '' s || :; printf '%s' \"${{s%?}}\")\n"
+        return (f"{{\n{command}\n}} << \"{delimiter}\" < <(IFS= read -r -d '' s || :; printf '%s' \"${{s%?}}\")\n"
                 f"{stdin_data}\n{delimiter}")
 
     def _staged_stdin_path(self) -> str:
@@ -601,6 +609,16 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             proc.stdout.close()
         except Exception:
             pass
+        # SDK backends run their blocking call in a worker thread, which can only
+        # park an exception (see _ThreadedProcessHandle.error). An unreachable
+        # backend must not look like a command that exited 1 with no output:
+        # re-raise so terminal_tool evicts the dead environment and rebuilds it.
+        _exec_error = getattr(proc, "error", None)
+        if isinstance(_exec_error, EnvironmentConnectionError):
+            # Close the trace before unwinding, the same way the KeyboardInterrupt path
+            # above does, so a dead backend still leaves an exit record for this wait.
+            trace.exception_exit()
+            raise _exec_error
         trace.natural_exit(proc.returncode)
 
         # Join the stdin writer before reading its error list: a child that exits without

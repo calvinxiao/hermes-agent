@@ -145,6 +145,132 @@ class TestDegradedToolResult:
         assert r2["exit_code"] == 0
         assert "back" in r2["output"]
 
+def _latch_unreachable(tt, monkeypatch, task_id):
+    """Build a real local env for *task_id*, then make its execute() fail the way a
+    remote backend does once it has latched "unreachable". Returns the call counter."""
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.delenv("TERMINAL_DEGRADED_MODE", raising=False)
+    assert json.loads(tt.terminal_tool("echo warm", task_id=task_id))["exit_code"] == 0
+    with tt._env_lock:
+        (env,) = tt._active_environments.values()
+    calls = {"n": 0}
+
+    def _dead(*a, **k):
+        calls["n"] += 1
+        raise EnvironmentConnectionError("sandbox was already found unreachable via the router")
+
+    monkeypatch.setattr(env, "execute", _dead)
+    return calls
+
+
+class TestConnectionErrorDuringExecute:
+    """An env that breaks after it was cached must be evicted, not retried in place."""
+
+    def test_terminal_evicts_without_retrying(self, isolated_env, monkeypatch):
+        calls = _latch_unreachable(isolated_env, monkeypatch, "t-latched")
+        r = json.loads(isolated_env.terminal_tool("pwd", task_id="t-latched"))
+        assert r["status"] == "degraded"
+        assert r.get("retry_hint")
+        assert calls["n"] == 1
+        with isolated_env._env_lock:
+            assert not isolated_env._active_environments
+
+        r2 = json.loads(isolated_env.terminal_tool("echo back", task_id="t-latched"))
+        assert r2["exit_code"] == 0
+        assert "back" in r2["output"]
+
+    def test_read_file_evicts_dead_env(self, isolated_env, monkeypatch, tmp_path):
+        from tools.builtin.files import tool as file_tools
+
+        target = tmp_path / "f.txt"
+        target.write_text("hello\n")
+        file_tools.clear_file_ops_cache()
+        # Go through env.execute like a remote backend, not the local native read.
+        monkeypatch.setattr(file_tools.ShellFileOperations, "_native_read_enabled", lambda self: False)
+        _latch_unreachable(isolated_env, monkeypatch, "default")
+
+        r = json.loads(file_tools.read_file_tool(str(target), task_id="default"))
+        assert r["status"] == "degraded"
+        assert "unreachable" in r["error"]
+        with isolated_env._env_lock:
+            assert not isolated_env._active_environments
+
+        r2 = json.loads(file_tools.read_file_tool(str(target), task_id="default"))
+        assert "hello" in r2.get("content", "")
+
+    def test_fail_mode_still_evicts(self, isolated_env, monkeypatch):
+        calls = _latch_unreachable(isolated_env, monkeypatch, "t-latched-fail")
+        monkeypatch.setenv("TERMINAL_DEGRADED_MODE", "fail")
+
+        r = json.loads(isolated_env.terminal_tool("pwd", task_id="t-latched-fail"))
+        assert r["status"] == "error"
+        assert calls["n"] == 1
+        with isolated_env._env_lock:
+            assert not isolated_env._active_environments
+
+        r2 = json.loads(isolated_env.terminal_tool("echo back", task_id="t-latched-fail"))
+        assert r2["exit_code"] == 0
+
+    def test_file_tool_after_terminal_rebuild_uses_new_env(self, isolated_env, monkeypatch, tmp_path):
+        from tools.builtin.files import tool as file_tools
+
+        target = tmp_path / "f.txt"
+        target.write_text("hello\n")
+        file_tools.clear_file_ops_cache()
+        monkeypatch.setattr(file_tools.ShellFileOperations, "_native_read_enabled", lambda self: False)
+        _latch_unreachable(isolated_env, monkeypatch, "default")
+        # file_ops is now cached against the env that is about to die.
+        with isolated_env._env_lock:
+            (dead,) = isolated_env._active_environments.values()
+        with file_tools._file_ops_lock:
+            file_tools._file_ops_cache["default"] = file_tools.ShellFileOperations(dead)
+
+        assert json.loads(isolated_env.terminal_tool("pwd", task_id="default"))["status"] == "degraded"
+        assert json.loads(isolated_env.terminal_tool("echo back", task_id="default"))["exit_code"] == 0
+
+        r = json.loads(file_tools.read_file_tool(str(target), task_id="default"))
+        assert "hello" in r.get("content", "")
+        with isolated_env._env_lock:
+            (live,) = isolated_env._active_environments.values()
+        assert live is not dead
+
+    def test_late_failure_spares_rebuilt_env(self, isolated_env, monkeypatch, tmp_path):
+        """A call that fails on the old env after a concurrent call rebuilt the key
+        must not tear down the new env."""
+        from tools.builtin.files import tool as file_tools
+        from terminal_backends.lifecycle import _evict_environment_for_task
+
+        a, b, c = (tmp_path / f"{n}.txt" for n in "abc")
+        for f in (a, b, c):
+            f.write_text("hello\n")
+        file_tools.clear_file_ops_cache()
+        monkeypatch.setattr(file_tools.ShellFileOperations, "_native_read_enabled", lambda self: False)
+        monkeypatch.setenv("TERMINAL_ENV", "local")
+        monkeypatch.delenv("TERMINAL_DEGRADED_MODE", raising=False)
+        assert "hello" in json.loads(file_tools.read_file_tool(str(a), task_id="default"))["content"]
+        with isolated_env._env_lock:
+            (old,) = isolated_env._active_environments.values()
+
+        def _dead_after_recovery(*a, **k):
+            # A concurrent call already gave up on the old env and built a new one.
+            _evict_environment_for_task("default")
+            assert json.loads(isolated_env.terminal_tool("echo rebuilt", task_id="default"))["exit_code"] == 0
+            raise EnvironmentConnectionError("sandbox was already found unreachable via the router")
+
+        monkeypatch.setattr(old, "execute", _dead_after_recovery)
+        assert json.loads(file_tools.read_file_tool(str(b), task_id="default"))["status"] == "degraded"
+
+        with isolated_env._env_lock:
+            (new,) = isolated_env._active_environments.values()
+        assert new is not old
+        new_cleanup = []
+        monkeypatch.setattr(new, "cleanup", lambda *a, **k: new_cleanup.append(1))
+        assert "hello" in json.loads(file_tools.read_file_tool(str(c), task_id="default"))["content"]
+        with isolated_env._env_lock:
+            assert isolated_env._active_environments.get("default") is new
+        assert not new_cleanup
+
+
 class TestNonInfrastructureFailuresUntouched:
     def test_nonzero_exit_is_not_degraded(self, isolated_env, monkeypatch):
         monkeypatch.setenv("TERMINAL_ENV", "local")

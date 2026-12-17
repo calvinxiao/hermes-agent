@@ -86,7 +86,7 @@ def _security_scan_skill(skill_dir: Path, baseline: Optional[Counter] = None,
 
 def _skill_lock_path(name: str) -> Path:
     """Per-skill lock file under ``<skills>/.locks/`` (same idiom as the usage ledger's
-    ``.usage.json.lock``), never inside the skill dir so delete/recreate cannot unlink it under a
+    ``.skill-usage.json.lock``), never inside the skill dir so delete/recreate cannot unlink it under a
     waiting writer. Keyed by a digest of the basename so ``foo`` and ``category/foo`` share one
     lock and no name can hit a filesystem limit (callers validate the basename first)."""
     digest = hashlib.sha256(Path(name).name.encode("utf-8", "surrogatepass")).hexdigest()

@@ -1368,6 +1368,11 @@ agent:
   # Default 3.
   # max_verify_nudges: 3
 
+  # Fire `pre_verify` hooks on turns that edited no file as well, for hooks that
+  # check read-only work (e.g. an investigation that stops before reading).
+  # Default false: the hook fires only after code edits.
+  # pre_verify_on_readonly_turns: false
+
   # Reasoning effort level (OpenRouter and Nous Portal)
   # Controls how much "thinking" the model does before responding.
   # Options: "xhigh" (max), "high", "medium", "low", "minimal", "none" (disable)

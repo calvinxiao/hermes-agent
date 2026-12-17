@@ -491,7 +491,7 @@ def test_end_to_end_telemetry_tracked_but_lifecycle_refused(skills_home):
 # ---------------------------------------------------------------------------
 
 def _seed_usage(skills_dir: Path, records: dict) -> None:
-    (skills_dir / ".usage.json").write_text(
+    (skills_dir.parent / ".skill-usage.json").write_text(
         json.dumps(records, indent=1), encoding="utf-8"
     )
 
@@ -638,7 +638,7 @@ def test_set_locked_round_trip_and_listing(skills_home):
 def test_is_locked_is_strict_on_a_corrupt_sidecar(skills_home):
     from tools import skill_usage as mod
 
-    (skills_home / "skills" / ".usage.json").write_text("{not json", encoding="utf-8")
+    (skills_home / ".skill-usage.json").write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError):  # json.JSONDecodeError; load_usage() would return {} here
         mod.is_locked("anything")
     assert mod.locked_skill_names() == []  # the listing stays best-effort
@@ -649,7 +649,7 @@ def test_is_locked_is_strict_on_a_corrupt_sidecar(skills_home):
 def test_is_locked_ignores_malformed_records_but_never_relaxes_a_truthy_flag(skills_home):
     from tools import skill_usage as mod
 
-    (skills_home / "skills" / ".usage.json").write_text(
+    (skills_home / ".skill-usage.json").write_text(
         json.dumps({"a": "junk", "b": {"locked": "yes"}, "c": {}}), encoding="utf-8")
     assert mod.is_locked("a") is False
     assert mod.is_locked("b") is True

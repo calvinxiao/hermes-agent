@@ -33,6 +33,8 @@ from tools.builtin.files.models import (
     tail_request, tail_start)
 from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
+from terminal_backends.environment import EnvironmentConnectionError
+from terminal_backends.lifecycle import _evict_environment_for_task
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
 from terminal_backends.workspace_paths import (
@@ -408,6 +410,21 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
         with _file_ops_lock:
             _file_ops_cache[task_id] = file_ops
     return file_ops
+
+
+def _file_tool_error(e: Exception, task_id: str) -> str:
+    """Error result for a file tool exception. A backend connection failure also evicts the
+    dead backend so the next file or terminal call builds a fresh one; without that a remote
+    env that latched "unreachable" stays cached and fails every call of the process."""
+    if not isinstance(e, EnvironmentConnectionError):
+        return tool_error(str(e))
+
+    logger.warning("file tool backend degraded: %s", e.reason)
+    try:
+        _evict_environment_for_task(task_id, e.env)
+    except Exception:
+        logger.debug("degraded-env eviction failed", exc_info=True)
+    return tool_error(e.reason, status="degraded", retry_hint=e.retry_hint)
 
 
 def clear_file_ops_cache(task_id: str | None = None):
@@ -828,7 +845,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                 "If you are stuck in a loop, stop reading and proceed with writing or responding.")
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
-        return tool_error(str(e))
+        return _file_tool_error(e, task_id)
 
 
 # ── Shared write/patch plumbing ──────────────────────────────────────────
@@ -1071,7 +1088,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             logger.debug("write_file expected denial: %s: %s", type(e).__name__, e)
         else:
             logger.error("write_file error: %s: %s", type(e).__name__, e, exc_info=True)
-        return tool_error(str(e))
+        return _file_tool_error(e, task_id)
 
 
 def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[str]] | str:
@@ -1207,7 +1224,7 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
                     "content, or search_files to locate the text.")
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
-        return tool_error(str(e))
+        return _file_tool_error(e, task_id)
 
 
 def search_tool(pattern: str, target: str = "content", path: str = ".",
@@ -1311,7 +1328,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                                   task_id=task_id)
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
-        return tool_error(str(e))
+        return _file_tool_error(e, task_id)
 
 
 def _note_search_complete(file_ops, result, result_dict: dict, *, pattern: str, path: str,

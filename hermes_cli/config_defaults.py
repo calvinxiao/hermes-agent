@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- AfterShip fork patch set: FORK.md intents #6 (logging.format / logging.file_enabled) and #18 (terminal.sandbox_per_trigger); defaults can only live here
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing
@@ -197,6 +198,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "verify_guidance": True,
         # Max consecutive `pre_verify` "continue" nudges per turn (hooks can't trap the loop).
         "max_verify_nudges": 3,
+        # Fire `pre_verify` hooks on turns that edited no file too (read-only work such as an
+        # investigation). False keeps the hook code-edit-only.
+        "pre_verify_on_readonly_turns": False,
         # Verification closure: after code edits in a workspace, refuse a final answer until fresh
         # verification evidence exists or the agent explains why it can't check (bounded loop,
         # passive ledger). False (default) because the nudges proved more noise than signal; true =
@@ -367,6 +371,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "docker_snap_compat": False,
         # Trusted profiles sharing one Docker container identity; empty = per-profile boundary.
         "docker_shared_container_key": "",
+        # One sandbox per triggering user inside a shared session: when on, a gateway turn with
+        # a user id keys its container ``session:<session key>:<user id>`` instead of
+        # ``session:<session key>``. Only matters with thread_sessions_per_user: false, where
+        # everyone in a thread shares one session. Needed when a sandbox must stand for exactly
+        # one person (per-user credentials resolved from the sandbox). The conversation stays
+        # shared; only command execution splits. Cron and turns without a user keep the session key.
+        "sandbox_per_trigger": False,
         # SSH: carry exported env vars between commands (cwd always carries). false = every command
         # starts from the login env, profile functions included. Local: TERMINAL_LOCAL_PERSISTENT.
         "persistent_shell": True,
@@ -1709,6 +1720,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Answers inside these blocks are the proxy's sentinels, not internal hosts, so the guard
         # dials them instead of rejecting them as private. Empty = normal private-address verdict.
         "fake_ip_ranges": [],
+        "trusted_private_ip_hosts": [],
         "redact_secrets": True,
         "redact_phone_numbers": True,  # false: E.164 numbers shown in replies/chat only, never other secrets
         # Ack for unattended model overrides on a vendor-trains-on-prompts tier (startup still warns).
@@ -1960,6 +1972,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
                 "show_tip", "desktop_project", "close_terminal",
                 "set_theme", "read_terminal", "read_window_below", "focus_pane",
             ],
+            # Tools that always stay in the model-visible array, MCP and plugin tools included.
+            # Each one costs its schema on every request; a deferred tool instead costs a
+            # tool_describe round trip each time the model first reaches for it.
+            "eager": [],
         },
         # Remote connector discovery/lifecycle through the Nous tool gateway.
         # The flag is the user's off switch; availability additionally requires
@@ -1970,6 +1986,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "level": "INFO",       # minimum level for agent.log: DEBUG, INFO, WARNING
         "max_size_mb": 5,      # max size per log file before rotation
         "backup_count": 3,     # rotated backups to keep
+        "format": "text",      # stderr stream format: text or gcp_json
+        "file_enabled": True,  # write local rotating log files
     },
     # Remote model-catalog manifest: curated OpenRouter / Nous Portal model lists fetched from this
     # URL (falls back to the in-repo snapshot on network failure), so picker lists update without a

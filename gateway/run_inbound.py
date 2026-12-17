@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- AfterShip fork patch set: FORK.md intents #32 (admission-committed phase mark) and #34 (no sender label on the synthesized resume turn)
 """Inbound message pipeline (_handle_message, text/media preparation, durable-turn markers, plugin injection) for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.
@@ -1352,16 +1353,20 @@ class GatewayInboundMixin(
         note_busy_admitting(event)
         notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
         if notice is None:
-            return True, await admit_message(authority, event)
-        # Enter admission on this task without yielding to the transport: _route_turn
-        # takes the stop fence and FIFO position before its first suspension. The ack
-        # can run while we wait for the turn, but must not outlive it.
-        ack = asyncio.create_task(self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-        try:
-            return True, await admit_message(authority, event)
-        finally:
-            ack.cancel()
-            await asyncio.gather(ack, return_exceptions=True)
+            reply = await admit_message(authority, event)
+        else:
+            # Enter admission on this task without yielding to the transport: _route_turn
+            # takes the stop fence and FIFO position before its first suspension. The ack
+            # can run while we wait for the turn, but must not outlive it.
+            ack = asyncio.create_task(self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            try:
+                reply = await admit_message(authority, event)
+            finally:
+                ack.cancel()
+                await asyncio.gather(ack, return_exceptions=True)
+        from agent.turn_phases import note_admission_committed
+        note_admission_committed(_quick_key)
+        return True, reply
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """Handle an incoming message from any platform: auth → command check → running-agent
@@ -1522,6 +1527,11 @@ class GatewayInboundMixin(
 
     def _prefix_inbound_sender_context(self, event: MessageEvent, source: SessionSource, message_text: str) -> str:
         """Attribute the sender in shared multi-user sessions and prepend history-backfill channel context."""
+        # AfterShip fork #34: the boot auto-resume turn is synthesized with empty text. A sender label
+        # would make it non-empty, so _prepare_resume_pending_message would treat it as a new (blank)
+        # user message instead of asking the agent to continue the interrupted task.
+        if getattr(event, "internal", False) is True and not message_text.strip():
+            return message_text
         message_text = label_shared_sender(
             source, message_text, group_sessions_per_user=getattr(self.config, "group_sessions_per_user", True),
             thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False))

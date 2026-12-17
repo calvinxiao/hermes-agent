@@ -57,6 +57,7 @@ concurrency:
 jobs:
   bundle:
     name: bundle ${{ matrix.target.label }}
+    if: github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     runs-on: ${{ matrix.target.runner }}
     # Leave time for setup, cache saves and smoke tests around the wheel build: the
     # slowest leg (win32-arm64) took 22 min cold and 14 warm, so a hang fails in an hour.

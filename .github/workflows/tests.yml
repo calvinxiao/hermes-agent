@@ -45,6 +45,7 @@ jobs:
     # run_tests_parallel.py partitions from the checkout alone, so every slice agrees
     # on the split without a planning job.
     name: Run tests (${{ matrix.slice }}/6)
+    if: github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 30
     strategy:
@@ -144,6 +145,39 @@ jobs:
         # (a half-extracted download, a worktree its later cleanup never removed).
         uses: ./.github/actions/check-clean-worktree
 
+  fork-tests:
+    # AfterShip fork (FORK.md intent #20): the suite above needs upstream-only larger runners,
+    # so outside upstream run the fork patch set's verification list on a standard runner.
+    # The list lives in scripts/ci/fork_tests.txt (FORK.md "验证" runs the same file).
+    name: Fork patch-set tests
+    if: github.repository != 'NousResearch/hermes-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run the fork patch-set tests
+        run: |
+          scripts/run_tests.sh --files-from scripts/ci/fork_tests.txt
+        env:
+          HERMES_TEST_FILE_TIMEOUT: 600
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
   e2e:
     # The core suites spawn real serve / gateway / tui_gateway / MCP / SQLite
     # writer processes per test; a 4-vCPU runner serialises them into timeouts.
@@ -153,7 +187,7 @@ jobs:
     # --slice partitions by the committed weights in scripts/run_tests_slice_weights.json
     # (the e2e files' walls included), so every slice computes the same split alone.
     name: e2e (${{ matrix.slice }}/5)
-    if: inputs.e2e
+    if: inputs.e2e && github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     strategy:
@@ -338,6 +372,7 @@ jobs:
     needs: e2e-upgrade-plan
     # 8 vCPU ran each moved shard within 13% of 16; git was already 11% slower on 16
     # than on 32 vCPU, so it was not halved again.
+    if: github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     runs-on: ${{ matrix.shard == 'git' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: 60
     strategy:

@@ -27,6 +27,7 @@ jobs:
     # run-workspace-checks.mjs --shard splits the UI suite with vitest --shard
     # and places every other check in one shard, balanced by measured cost.
     #
+    if: github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     # fail-fast is off: a failing shard must not cancel the other, or the run
     # loses the full failure list. Branch protection requires only the
     # aggregate check in ci.yaml, which sees one result for the whole matrix.

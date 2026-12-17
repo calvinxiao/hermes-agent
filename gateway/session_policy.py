@@ -471,6 +471,7 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
                  client_local=False):
     from agent.runtime_cwd import resolve_agent_cwd
     from terminal_backends.terminal_scope import build_profile_terminal_scope, default_terminal_scope
+    from tui_gateway.launch_profile_policy import launch_terminal_env_for
     from hermes_constants import get_hermes_home
 
     source = params.get('source', 'cli')
@@ -530,7 +531,11 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
     named = workspace_posture and source != 'tool' and cwd_named and 'toolsets' not in params
     coding_posture = named and _in_coding_workspace(config, source, cwd)
     enabled = _resolve_toolsets(params, config, source, safe_mode, coding_posture, bypass=ignore_user_config)
-    terminal = build_profile_terminal_scope(get_hermes_home()) if profile_terminal else default_terminal_scope()
+    # The process home keeps its env-only TERMINAL_* keys (FORK.md intent #12): a dashboard session freezes
+    # this policy, and without the overlay the K8s-injected gke_sandbox router token is gone (401).
+    home = get_hermes_home()
+    terminal = (build_profile_terminal_scope(home, env_overlay=launch_terminal_env_for(home))
+                if profile_terminal else default_terminal_scope())
     # The client's launch folder is a path on THIS host: a remote or container backend keeps its own
     # configured cwd unless the user picked this folder for the session.
     if params.get('cwd_explicit') is True or terminal_uses_host_cwd(terminal):

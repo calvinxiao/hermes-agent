@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- AfterShip fork patch set: FORK.md intent #12 (launch terminal overlay in _profile_runtime_scope)
 """Gateway runner - entry point for messaging platform integrations.
 
 Provides ``start_gateway()`` (start all configured adapters) and ``GatewayRunner`` (lifecycle).
@@ -1665,12 +1666,23 @@ def _profile_runtime_scope(
     ``set_secret_scope`` makes the profile ``.env`` the credential source without mutating
     ``os.environ``, so subprocesses never inherit cross-profile secrets."""
     from agent.runtime_scope import bind_state, scope_for_profile
+    from tui_gateway.launch_profile_policy import launch_terminal_env_for
 
     # One bind: the runtime scope first, then home override, secrets (hydrated under that home
     # unless the caller prepared them off-loop) and the profile's COMPLETE terminal policy, never
     # ambient TERMINAL_* a prior turn set (first-writer-wins backend leak; #68559).
+    # The process home keeps its env-only TERMINAL_* keys (FORK.md intent #12): cron session turns
+    # bind here even on a single-profile gateway, and without the overlay the K8s-injected
+    # gke_sandbox router token is gone and every sandbox command gets a 401. bind_state skips the
+    # off-loop record (#153063) whenever an overlay is passed, so reuse that record's policy here:
+    # every record is built through this function, so it already carries the overlay.
+    env_overlay = launch_terminal_env_for(profile_home)
+    if prepared_terminal_scope is None and env_overlay is not None:
+        from agent.prepared_scopes import prepared_for
+        prepared_terminal_scope = (prepared_for(profile_home) or (None, None))[1]
     tokens = bind_state(scope_for_profile(profile_home), secrets=prepared_secret_scope,
-                        hydrate_secrets=hydrate_secrets, terminal_policy=prepared_terminal_scope)
+                        hydrate_secrets=hydrate_secrets, terminal_policy=prepared_terminal_scope,
+                        env_overlay=env_overlay)
     try:
         yield
     finally:

@@ -7,9 +7,9 @@
   },
   "libs": {
     "brotli": {
-      "sha256": "db1502601d40fb44e6085ad8bfd9311a8b472e98db831ceec9d404c5708bb52c",
-      "url": "https://packages.termux.dev/apt/termux-main/pool/main/b/brotli/brotli_1.2.0_aarch64.deb",
-      "version": "1.2.0"
+      "sha256": "4fba29438b2b44f8470d52173b4548e938542dc2fc632f8699be5a284cbb9485",
+      "url": "https://packages.termux.dev/apt/termux-main/pool/main/b/brotli/brotli_1.2.1_aarch64.deb",
+      "version": "1.2.1"
     },
     "c-ares": {
       "sha256": "7681fc23e822d7988ba8b2adf3468f93ae68f724dda365cff1385096a9fa87e6",

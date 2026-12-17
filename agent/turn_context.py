@@ -21,6 +21,7 @@ from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.memory_context import build_memory_context_block, sanitize_context
 from agent.memory_provider import is_trivial_prompt
+from agent.turn_phases import mark_turn_phase
 from session_rules.turns import VOICE_ASIDE_DISPLAY_METADATA_KEY, flatten_message_text
 from agent.lsp.deferred import forward_to_agent as forward_lsp_verdicts
 from agent.plugin_live_notes import pop_plugin_notices
@@ -1147,6 +1148,7 @@ def _memory_turn_start_and_prefetch(
     with suppress(Exception):
         if not is_trivial_prompt(_query):
             ext_prefetch_cache = agent._memory_manager.prefetch_all(_query, session_id=agent.session_id) or ""
+    mark_turn_phase("memory_prefetch")
     # Deterministic recall indicator via _emit_status so the model can't silently
     # drop injected memory.
     if ext_prefetch_cache:
@@ -1284,6 +1286,7 @@ def build_turn_context(
     # The updater imports transcript helpers here without the full prompt builder.
     from agent.surface_switch import stage_turn_reply_surface
     from agent.turn_context_compaction import CompactionOutcome, run_turn_start_compaction
+    mark_turn_phase("conversation_start")
 
     turn_trace_mark("prompt_start")
     # Guard stdio against OSError from broken pipes (systemd/headless/daemon).
@@ -1326,6 +1329,7 @@ def build_turn_context(
         agent._emit_pending_fallback_notice()
     _publish_runtime_main(agent)
     _refresh_mcp_tools_between_turns(agent)
+    mark_turn_phase("mcp_refresh")
 
     if isinstance(user_message, str):
         user_message = sanitize_surrogates(user_message)
@@ -1405,6 +1409,7 @@ def build_turn_context(
     # `/delegation <backend> --now`: after the pin restore, so a fresh agent rebuilds too.
     from agent.delegation_backends import apply_requested_tool_rebuild
     apply_requested_tool_rebuild(agent)
+    mark_turn_phase("system_prompt")
 
     # Bot Mode DM tool — injected ONLY into a bot's canonical "Bot Chat" session (same
     # gate as the protocol section); gate is session-stable, so cache-safe.
@@ -1428,6 +1433,8 @@ def build_turn_context(
     ):
         agent._flush_messages_to_session_db(conversation_history, conversation_history)
 
+    mark_turn_phase("session_row")
+
     # Before turn-start compaction: its summary request quotes recent user turns, this one included,
     # so a vetoed prompt skips it (the turn makes no model call at all).
     _blocks: list[str] = []
@@ -1436,6 +1443,7 @@ def build_turn_context(
         original_user_message=original_user_message, messages=messages,
         conversation_history=conversation_history, blocks=_blocks,
     )
+    mark_turn_phase("pre_llm_hooks")
     plugin_block_message = _blocks[0] if _blocks else ""  # first veto wins
     compaction = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
@@ -1450,6 +1458,7 @@ def build_turn_context(
     active_system_prompt = compaction.active_system_prompt
     conversation_history = compaction.conversation_history
     current_turn_user_idx = compaction.current_turn_user_idx
+    mark_turn_phase("compaction")
     # Check what will actually reach the model: compaction may have dropped a notice
     # seen during restore, or retained it across a rotation that reset the flush history.
     stage_turn_reply_surface(agent, active_system_prompt, messages)
@@ -1461,6 +1470,7 @@ def build_turn_context(
     )
 
     _bind_interrupt_scope(agent, ra)
+    mark_turn_phase("skills_note")
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
     ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
         agent, original_user_message, turn_author, previous_user_message)

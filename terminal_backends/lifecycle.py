@@ -397,9 +397,13 @@ def cleanup_vm(task_id: str, *, force_remove: bool = False):
     )
 
 
-def _evict_environment_for_task(task_id: Optional[str]) -> None:
+def _evict_environment_for_task(task_id: Optional[str], failed_env=None) -> None:
     """Drop any cached env for *task_id* (and its collapsed key) after an
-    infrastructure failure, so later calls don't reuse a dead connection."""
+    infrastructure failure, so later calls don't reuse a dead connection.
+
+    With *failed_env*, only a key still holding that env is dropped: a call that
+    failed on the old env must not tear down the one a concurrent call already
+    rebuilt (and the commands running on it)."""
     from tools.terminal_tool import (
         _active_environments, _env_lock, _last_activity, _resolve_container_task_id,
     )
@@ -410,6 +414,8 @@ def _evict_environment_for_task(task_id: Optional[str]) -> None:
     evicted = []
     with _env_lock:
         for key in keys:
+            if failed_env is not None and _active_environments.get(key) is not failed_env:
+                continue
             env = _active_environments.pop(key, None)
             _last_activity.pop(key, None)
             if env is not None:

@@ -35,6 +35,7 @@ jobs:
     # cargo builds codegen units and test binaries in parallel across the
     # cores. This lane also builds the crate from the start when Cargo.toml
     # changes.
+    if: github.repository == 'NousResearch/hermes-agent'  # AfterShip fork: the larger runners this job needs exist only upstream (FORK.md intent #20)
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
     defaults:

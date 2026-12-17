@@ -142,6 +142,7 @@ def _prepare(authority, session_id, mcp_only=False, adopt_only=False):
     from gateway.session_persistence import authority_persistence
     from gateway.session_policy import SURFACES, restore_policy
     from terminal_backends.terminal_scope import build_profile_terminal_scope
+    from tui_gateway.launch_profile_policy import launch_terminal_env_for
     store = authority_persistence(authority)
     generation = store.sessions.get(session_id).runtime_generation
     stored = store.bindings.receipt(session_id).policy
@@ -150,7 +151,8 @@ def _prepare(authority, session_id, mcp_only=False, adopt_only=False):
     if old.ignore_user_config or old.source not in SURFACES:
         return None
     home = store.scope.profile_dir
-    terminal = {} if mcp_only or adopt_only else build_profile_terminal_scope(home)
+    terminal = {} if mcp_only or adopt_only else build_profile_terminal_scope(
+        home, env_overlay=launch_terminal_env_for(home))
     live, picked = load_profile_config(home), store.runtime.policy_picks(session_id)
     base = old
     if not mcp_only:

@@ -20,6 +20,7 @@ from agent.context_compressor import _DB_PERSISTED_MARKER
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
+from agent.turn_stop_gates import PRE_VERIFY_WITHHELD
 from agent.review_signals import build_review_signals, skill_review_due
 from agent.served_model import result_model_fields
 
@@ -301,13 +302,14 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
 def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
     """A recovery exit whose text is already the unflushed tail row (the iteration-budget summary, a
     stop gate's answer kept as the budget fallback) stores the rewrite the user gets, not the model
-    text (#44239). A held turn's hidden answer becomes the published reply; the model already saw
-    it, so ``api_content`` keeps its bytes on the wire."""
+    text (#44239). A held turn's hidden answer, or one a ``pre_verify`` hook sent back, becomes
+    the published reply; the model already saw it, so ``api_content`` keeps its bytes on the wire."""
     tail = messages[-1] if messages else None
     if not (isinstance(tail, dict) and tail.get("role") == "assistant" and tail.get("content") == raw
             and not tail.get(_DB_PERSISTED_MARKER)):
         return
-    if tail.get("display_kind") == "hidden" and getattr(agent, "_hold_stream", False) is True:
+    withheld = bool(tail.pop(PRE_VERIFY_WITHHELD, False))
+    if tail.get("display_kind") == "hidden" and (withheld or getattr(agent, "_hold_stream", False) is True):
         del tail["display_kind"]
         if final != raw:
             tail.setdefault("api_content", raw)

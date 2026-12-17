@@ -33,6 +33,17 @@ class TestMaxVerifyNudges:
         )
 
 
+class TestPreVerifyOnReadonlyTurns:
+    def test_off_by_default(self):
+        assert verify_hooks.pre_verify_on_readonly_turns({}) is False
+        assert verify_hooks.pre_verify_on_readonly_turns({"agent": {}}) is False
+
+    def test_reads_bool_and_strings(self):
+        assert verify_hooks.pre_verify_on_readonly_turns({"agent": {"pre_verify_on_readonly_turns": True}})
+        assert verify_hooks.pre_verify_on_readonly_turns({"agent": {"pre_verify_on_readonly_turns": "true"}})
+        assert not verify_hooks.pre_verify_on_readonly_turns({"agent": {"pre_verify_on_readonly_turns": "false"}})
+
+
 class TestCodingVerifyGuidance:
     def test_enabled_by_default(self):
         assert (

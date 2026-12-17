@@ -450,7 +450,7 @@ marks with bounded provenance, first-use or reuse state, reuse-after-patch
 state, a use-count bucket and `skill_name`: the skill's name only when it is a
 skill Hermes ships (`skills/` or `optional-skills/`), otherwise `custom`. Hermes
 derives reuse and patch-generation continuity transactionally in its existing
-`skills/.usage.json` state; local or agent-created skill names and exact counts
+`.skill-usage.json` state; local or agent-created skill names and exact counts
 or generations never enter Relay metrics events, SQLite dimensions, or packages. A use after a new patch is counted once as
 `reused_after_patch`; later uses remain ordinary reuse until another patch.
 Task-outcome attribution after a patch remains deferred until its window and

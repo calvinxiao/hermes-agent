@@ -205,12 +205,12 @@ hermes curator purge --days 90   # one-off TTL override
 ## What "agent-created" means
 
 The curator only manages skills explicitly marked as **agent-created** in
-`~/.hermes/skills/.usage.json`. A skill qualifies when ALL of the following
+`~/.hermes/.skill-usage.json`. A skill qualifies when ALL of the following
 are true:
 
 1. Its name is **not** in `~/.hermes/skills/.bundled_manifest` (bundled skills shipped with the repo).
 2. Its name is **not** in `~/.hermes/skills/.hub/lock.json` (hub-installed skills).
-3. Its `.usage.json` entry has `"created_by": "agent"` or `"agent_created": true`.
+3. Its `.skill-usage.json` entry has `"created_by": "agent"` or `"agent_created": true`.
 
 Currently, only the **background self-improvement review fork** sets this marker
 — when it creates a new umbrella skill during its periodic review pass (~every 10
@@ -227,7 +227,7 @@ leaves them alone.
 
 :::warning[Your hand-written skills are NOT curated]
 If you manually created a `SKILL.md` or pointed Hermes at an external skill
-directory, that skill will have a `.usage.json` entry with `created_by: null`
+directory, that skill will have a `.skill-usage.json` entry with `created_by: null`
 (or the field absent). The curator will not touch it. The same applies to
 skills the foreground agent created at your request (`created_by: learn`).
 
@@ -296,7 +296,7 @@ The stored field is named `created_by`, but it is consumed as "may autonomous
 curation touch this?" — not "who wrote this file". Those are different
 questions, and for records predating the marker the authorship answer is simply
 unrecoverable. The name is kept because it is already on disk in every
-`.usage.json`; read it as policy. `hermes curator adopt` changes the policy, and
+`.skill-usage.json`; read it as policy. `hermes curator adopt` changes the policy, and
 says nothing about who authored the file.
 :::
 
@@ -334,7 +334,7 @@ hermes curator pin <skill>
 hermes curator unpin <skill>
 ```
 
-The flag is stored as `"pinned": true` on the skill's entry in `~/.hermes/skills/.usage.json`, so it survives across sessions.
+The flag is stored as `"pinned": true` on the skill's entry in `~/.hermes/.skill-usage.json`, so it survives across sessions.
 
 Skills named in any cron job's `skills:` list are protected the same way for **auto-transitions** (the curator never stales/archives them while the reference remains), even when the job is paused or disabled. Prefer an explicit pin when you also want `skill_manage delete` blocked.
 
@@ -376,7 +376,7 @@ What a lock is not:
 
 ## Usage telemetry
 
-The curator maintains a sidecar at `~/.hermes/skills/.usage.json` with one entry per skill:
+The curator maintains a sidecar at `~/.hermes/.skill-usage.json` with one entry per skill:
 
 ```json
 {

@@ -31,7 +31,7 @@ def test_file_tools_refuse_a_locked_skill_and_its_record(locked_home):
     refused = [json.loads(write_file_tool(str(locked), "replaced\n")),
                json.loads(patch_tool(path=str(locked), old_string="body", new_string="changed")),
                json.loads(write_file_tool(str(locked.parent / "references/new.md"), "x\n")),
-               json.loads(write_file_tool(str(locked_home / "skills/.usage.json"), "{}\n"))]
+               json.loads(write_file_tool(str(locked_home / ".skill-usage.json"), "{}\n"))]
     allowed = json.loads(patch_tool(path=str(free), old_string="body", new_string="changed"))
 
     for res in refused:
@@ -49,7 +49,9 @@ def test_file_tools_refuse_a_locked_skill_and_its_record(locked_home):
     ("git -C {L} checkout -- .", True),
     ("bash -c 'cp /etc/hosts {L}/SKILL.md'", True),
     ("python3 -c \"open('{L}/SKILL.md','w').write('x')\"", True),
-    ("echo {{}} > {H}/skills/.usage.json", True),
+    # AfterShip fork (FORK.md intent #22): the lock record lives at HERMES_HOME/.skill-usage.json.
+    ("echo {{}} > {H}/.skill-usage.json", True),
+    ("python3 -c \"open('{H}/.skill-usage.json','w').write('{{}}')\"", True),
     ("hermes curator unlock locked-skill", True),
     ("echo checking\nsed -i s/body/x/ {L}/SKILL.md", True),
     ("sudo -u root rm -rf {L}", True),
@@ -95,7 +97,7 @@ def test_lock_resolves_by_display_name_as_well_as_directory(locked_home):
 def unreadable_record(locked_home, request):
     """The sidecar ``locked_home`` just wrote, damaged without deleting it (#147986). A record that
     parses but is not an object is damage as well: it cannot say which skills are locked."""
-    (locked_home / "skills/.usage.json").write_text(request.param, encoding="utf-8")
+    (locked_home / ".skill-usage.json").write_text(request.param, encoding="utf-8")
     return locked_home
 
 
@@ -109,7 +111,7 @@ def test_a_damaged_lock_record_fails_closed_over_every_skill(unreadable_record):
 
     refused = [json.loads(write_file_tool(str(free), "replaced\n")),
                json.loads(patch_tool(path=str(free), old_string="body", new_string="changed")),
-               json.loads(write_file_tool(str(home / "skills/.usage.json"), "{}\n"))]
+               json.loads(write_file_tool(str(home / ".skill-usage.json"), "{}\n"))]
     allowed = json.loads(write_file_tool(str(home / "notes.md"), "x\n"))
 
     for res in refused:
@@ -135,7 +137,7 @@ def test_repairing_the_lock_record_restores_the_per_skill_guards(unreadable_reco
     from tools.skill_lock import path_refusal
 
     home = unreadable_record
-    (home / "skills/.usage.json").write_text(json.dumps({"locked-skill": {"locked": True}}), encoding="utf-8")
+    (home / ".skill-usage.json").write_text(json.dumps({"locked-skill": {"locked": True}}), encoding="utf-8")
     assert path_refusal([str(home / "skills/ops/free-skill/SKILL.md")]) is None
     assert "locked" in (path_refusal([str(home / "skills/ops/locked-skill/SKILL.md")]) or "")
 
@@ -146,7 +148,7 @@ def test_a_readable_record_with_nothing_locked_stays_writable(locked_home):
     from tools.skill_lock import command_refusal, path_refusal
 
     assert skill_usage.set_locked("locked-skill", False)
-    record = locked_home / "skills/.usage.json"
+    record = locked_home / ".skill-usage.json"
     assert path_refusal([str(record)]) is None
     assert command_refusal(f"echo x > {record}", str(locked_home)) is None
 
@@ -158,7 +160,7 @@ def test_usage_bumps_never_save_over_a_damaged_lock_record(unreadable_record):
     from tools.skill_lock import command_refusal, path_refusal
 
     home = unreadable_record
-    record = home / "skills/.usage.json"
+    record = home / ".skill-usage.json"
     before = record.read_bytes()
     skill_usage.bump_view("free-skill")
     skill_usage.bump_use("free-skill")
@@ -175,11 +177,11 @@ def test_a_damaged_lock_record_stays_protected_with_no_skills_on_disk(tmp_path, 
     from tools.skill_lock import command_refusal, path_refusal
 
     home = tmp_path / "hh"
-    record = home / "skills/.usage.json"
+    record = home / ".skill-usage.json"
     record.parent.mkdir(parents=True)
     record.write_text('{"archived-skill": {"locked": true}', encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     assert "cannot be read" in (path_refusal([str(record)]) or "")
-    for command in (f"echo '{{}}' > {record}", f"find {home}/skills -name .usage.json -exec rm {{}} +"):
+    for command in (f"echo '{{}}' > {record}", f"find {home} -name .skill-usage.json -exec rm {{}} +"):
         assert "cannot be read" in (command_refusal(command, str(home)) or ""), command
     assert command_refusal(f"cat {record}", str(home)) is None

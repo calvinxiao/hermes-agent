@@ -113,9 +113,9 @@ async def test_ingress_drops_the_bot_reply_and_still_admits_the_human(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_reason", ["billing", "auth_permanent"])
-async def test_a_billing_or_auth_failure_holds_bot_turns_until_a_human_writes(monkeypatch, clock, failure_reason):
-    """#143940: after a turn fails on a 402 or a dead credential, a bot's message (here: another
-    profile's echo of its own 402 reply) starts no turn, however long it waits, until a human writes."""
+async def test_a_billing_or_auth_failure_does_not_hold_bot_turns(monkeypatch, clock, failure_reason):
+    """AfterShip fork #26 (upstream #143940 holds them): after a turn fails on a 402 or a dead
+    credential, a bot's @mention in that channel still starts a turn; only the chain rules apply."""
     from gateway.platforms.base import MessageEvent
     from gateway.run import GatewayRunner
 
@@ -143,34 +143,12 @@ async def test_a_billing_or_auth_failure_holds_bot_turns_until_a_human_writes(mo
     await runner._deliver_turn_response_then_limit_offer(
         asked, asked.source, None, "k", 1, failed, [], "Billing or credits exhausted: HTTP 402", None, False)
 
-    for n in range(3):
-        assert await runner._hm_admit_event(_event(PEER, f"Billing or credits exhausted: HTTP 402 #{n}", True)) is None
-        clock.advance(3600)  # the hold outlives every guard window
-    assert await runner._hm_admit_event(_event(HUMAN, "topped up, go on", False)) is not None
-    assert await runner._hm_admit_event(_event(PEER, "welcome back", True)) is not None
-
-    # A human message admitted while the failing turn still ran resets the chain before the failure
-    # holds it; that human's own turn succeeding (the account was fixed) ends the hold.
-    await runner._deliver_turn_response_then_limit_offer(
-        asked, asked.source, None, "k", 1, failed, [], "Billing or credits exhausted: HTTP 402", None, False)
-    assert await runner._hm_admit_event(_event(PEER, "still out of credits?", True)) is None
-    for unfinished in ({"failed": False, "completed": False}, {"failed": False, "completed": True, "interrupted": True}):
-        await runner._deliver_turn_response_then_limit_offer(asked, asked.source, None, "k", 1, unfinished, [], "", None, False)
-        assert await runner._hm_admit_event(_event(PEER, f"anyone? {unfinished}", True)) is None
-    await runner._deliver_turn_response_then_limit_offer(
-        asked, asked.source, None, "k", 1, {"failed": False, "completed": True}, [], "Done.", None, False)
-    assert await runner._hm_admit_event(_event(PEER, "great, thanks", True)) is not None
-
-    # A failure a retry can fix (rate limit) holds nothing.
-    await runner._deliver_turn_response_then_limit_offer(
-        asked, asked.source, None, "k", 1, {"failed": True, "failure_reason": "rate_limit", "failure_retryable": True},
-        [], "rate limited", None, False)
-    assert await runner._hm_admit_event(_event("bot_b", "still there?", True)) is not None
+    assert await runner._hm_admit_event(_event(PEER, "disk 95% on db-1", True)) is not None
+    assert await runner._hm_admit_event(_event("bot_b", "INC-42 paged", True)) is not None
 
 
-def test_a_usage_window_limit_holds_bot_turns_only_until_its_reset(clock):
-    """A Nous usage-window 402 says when it resets: the hold ends then, with no human message.
-    The result is the one the agent's billing path builds (``_billing_failure_result``)."""
+def test_a_usage_window_limit_does_not_hold_bot_turns(clock):
+    """The result is the one the agent's billing path builds (``_billing_failure_result``)."""
     import time
 
     from agent.conversation_loop import _billing_failure_result
@@ -183,9 +161,7 @@ def test_a_usage_window_limit_holds_bot_turns_only_until_its_reset(clock):
         usage_window=("You've hit your 5-hour limit.", time.time() + 600, None))
     assert (limited["failure_reason"], limited["failure_retryable"]) == ("billing", False)
     guard.settle_turn(CHAT, limited)
-    assert guard.chain_admit(CHAT, PEER, "still limited?", is_bot=True) == (False, "held")
-    clock.advance(601)
-    assert guard.chain_admit(CHAT, PEER, "limit reset?", is_bot=True) == (True, "ok")
+    assert guard.chain_admit(CHAT, PEER, "still limited?", is_bot=True) == (True, "ok")
 
 
 def test_bot_users_marks_a_peer_on_a_platform_without_a_bot_flag():

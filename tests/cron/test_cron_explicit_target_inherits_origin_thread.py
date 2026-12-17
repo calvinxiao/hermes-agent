@@ -79,7 +79,7 @@ def test_different_chat_does_not_inherit_the_origin_thread():
 def test_platforms_without_durable_topic_lanes_keep_posting_top_level(platform, chat, thread):
     """Matrix (auto_thread) and Mattermost (reply_mode: thread) stamp the creation message's own
     id as the origin thread; inheriting it would move existing room jobs into that message's
-    reply thread with no top-level opt-out. Only Telegram topics and Slack threads inherit."""
+    reply thread with no top-level opt-out. Only Telegram topics inherit (Slack: FORK.md #36)."""
     origin = {"platform": platform, "chat_id": chat, "thread_id": thread}
     target = _resolved(_job(f"{platform}:{chat}", origin))
     assert target["thread_id"] is None
@@ -94,12 +94,37 @@ def test_stale_slack_per_message_thread_is_not_inherited(monkeypatch):
     assert target["thread_id"] is None
 
 
-def test_genuine_slack_thread_on_a_non_home_chat_is_still_inherited(monkeypatch):
-    """Removing the Slack-only gate must not weaken Slack: a real thread on a non-home chat is
-    a location and keeps being inherited."""
+def test_explicit_slack_chat_target_posts_at_root_not_origin_thread(monkeypatch):
+    """AFTERSHIP LOCAL (FORK.md #36): a Slack thread is a reply chain, not a durable place.
+    An explicit ``slack:<chat>`` on the origin chat posts at the channel root even when the job
+    was created inside a thread on a non-home channel (2026-12-08 Ally: a daily report kept
+    landing in the creation thread after deliver was set to ``slack:<chat>``)."""
     monkeypatch.setattr(sd, "_get_home_target_chat_id", lambda platform: "DHOME")
     origin = {"platform": "slack", "chat_id": "C0TEAM", "thread_id": "1700000000.000100"}
     target = _resolved(_job("slack:C0TEAM", origin))
+    assert target["thread_id"] is None
+
+
+def test_explicit_slack_thread_target_keeps_its_thread(monkeypatch):
+    """``slack:<chat>:<thread_ts>`` is how a job asks for a thread; that path is untouched.
+    The Slack plugin parses the thread out of the target; stand in for it here."""
+    monkeypatch.setattr(sd, "_get_home_target_chat_id", lambda platform: "DHOME")
+    monkeypatch.setattr("gateway.outbound.send.prepare_send_message_platforms", lambda: None)
+    monkeypatch.setattr(
+        "gateway.outbound.send.resolve_send_target",
+        lambda platform, rest, **kw: (*rest.split(":", 1), None))
+    origin = {"platform": "slack", "chat_id": "C0TEAM", "thread_id": "1700000000.000100"}
+    target = _resolved(_job("slack:C0TEAM:1711111111.000200", origin))
+    assert target["chat_id"] == "C0TEAM"
+    assert target["thread_id"] == "1711111111.000200"
+
+
+def test_slack_origin_delivery_still_follows_creation_thread(monkeypatch):
+    """``deliver=origin`` keeps delivering into the creation thread on a non-home channel."""
+    monkeypatch.setattr(sd, "_get_home_target_chat_id", lambda platform: "DHOME")
+    origin = {"platform": "slack", "chat_id": "C0TEAM", "thread_id": "1700000000.000100"}
+    target = _resolved(_job("origin", origin))
+    assert target["chat_id"] == "C0TEAM"
     assert target["thread_id"] == "1700000000.000100"
 
 

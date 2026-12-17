@@ -9,9 +9,8 @@ new chain; each bot message after it is one hop and ``max_hops`` caps them; a bo
 text inside one chain is one hop, not a new ask; and with ``bot_replies_expect_reply`` false (the
 default) a bot answering the reply this bot delivered to it is not answered again (#137027).
 
-After a turn there fails on billing or authentication (``hold``), no bot message starts a turn in that
-conversation until a human message arrives or a turn succeeds (or, for a limit with a reset time, until it resets):
-every such turn would fail the same way (#143940).
+Upstream holds bot messages after a turn fails on billing or authentication (#143940). The AfterShip
+fork keeps the ``hold`` bookkeeping but ``chain_admit`` ignores it (FORK.md #26).
 """
 
 from __future__ import annotations
@@ -160,7 +159,8 @@ class BotLoopGuard:
 
     def chain_admit(self, conversation: Hashable, sender: str, text: str, *, is_bot: bool) -> tuple[bool, str]:
         """Apply the chain rules to one admitted inbound message. Returns ``(allowed, state)``; state is
-        ``disabled``, ``human`` (chain reset), ``ok``, ``held``, ``max_hops``, ``duplicate`` or ``reply_to_reply``."""
+        ``disabled``, ``human`` (chain reset), ``anonymous``, ``ok``, ``max_hops``, ``duplicate`` or
+        ``reply_to_reply``."""
         settings = self._settings()
         if not settings.enabled:
             return True, "disabled"
@@ -170,11 +170,14 @@ class BotLoopGuard:
             if not is_bot:
                 self._chains.pop(conversation, None)
                 return True, "human"
+            # No sender id (Slack Workflow Builder: user=None): nothing to tell its asks apart or to show it
+            # answers us, and such senders cannot reply to us. Only the ``admit`` budget applies.
+            if not sender:
+                return True, "anonymous"
+            # AfterShip fork #26: a billing/auth hold does not stop bot messages. The chain is per channel,
+            # so a hold would silently drop every alert bot's @mention there until a human posts; max_hops
+            # and the admit budget already end a loop of failing replies.
             chain = self._chains.get(conversation)
-            if chain is not None and chain.held:
-                if chain.held_until is None or now < chain.held_until:
-                    return False, "held"
-                chain = None  # the limit reset: this message starts a fresh chain
             if chain is None or now - chain.updated > settings.cooldown_seconds:
                 chain = self._chains[conversation] = _Chain()
             chain.updated = now
@@ -235,7 +238,8 @@ class BotLoopGuard:
         """Record that this bot's reply to bot ``recipient`` went out. Only a delivered reply makes the
         recipient's next message an answer to an answer: a message still waiting for its turn, or one
         the turn chose to leave unanswered, does not."""
-        if not self._settings().enabled:
+        # An anonymous sender never entered the chain; recording it would clear a peer's ``replied_to``.
+        if not recipient or not self._settings().enabled:
             return
         with self._lock:
             chain = self._chains.get(conversation)

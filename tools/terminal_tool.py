@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# health: allow FILE_LINES -- AfterShip fork patch set: FORK.md intents #18 (sandbox_per_trigger container key) and #25 (evict the cached env on connection errors)
 """Terminal tool: run shell commands in the configured backend.
 
 Backends (``TERMINAL_ENV``): local (default), docker, modal (direct or
@@ -140,7 +141,7 @@ def _container_profile() -> str:
 
 
 from approval.context import get_current_session_key
-from gateway.session_context import get_session_env
+from gateway.session_context import _UNSET, _VAR_MAP, get_session_env
 from utils import is_truthy_value
 from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
@@ -641,7 +642,7 @@ def _resolve_container_task_id(task_id: Optional[str]) -> str:
     if not session_key:
         return _sessionless_container_key(scope.docker_profile_scoped)
     if not scope.docker_profile_scoped:
-        return _qualify_task_key(f"session:{session_key}")
+        return _qualify_task_key(_per_trigger_key(f"session:{session_key}", session_key))
     return _workspace_container_key(profile_container_key(_container_profile()), task_id)
 
 
@@ -690,6 +691,32 @@ def _workspace_container_key(base: str, task_id: Optional[str]) -> str:
         if digest:
             return f"{base}:ws:{digest}"
     return base
+
+
+def _per_trigger_key(base: str, session_key: str) -> str:
+    """``base`` plus this turn's user when ``terminal.sandbox_per_trigger`` is on (AfterShip fork).
+
+    With thread_sessions_per_user: false everyone in a thread shares one session and so one
+    sandbox; a deployment that resolves per-user credentials from the sandbox (one sandbox =
+    one person) turns this on to give each triggering user their own. The user is read from
+    the turn's ContextVars only: get_session_env() falls back to os.environ, which can name a
+    previous turn's user. Cron turns and turns without a user keep ``base``; so does a session
+    key that already ends with the user (thread_sessions_per_user: true).
+    """
+    if not _tenv_bool("TERMINAL_SANDBOX_PER_TRIGGER", "false"):
+        return base
+
+    def turn_value(name: str) -> str:
+        var = _VAR_MAP.get(name)
+        value = var.get() if var is not None else _UNSET
+        return "" if value is _UNSET or not value else str(value)
+
+    if turn_value("HERMES_CRON_SESSION"):
+        return base
+    user = turn_value("HERMES_SESSION_USER_ID")
+    if not user or session_key.endswith(":" + user):
+        return base
+    return f"{base}:{user}"
 
 
 def resolve_task_overrides(task_id: Optional[str]) -> dict[str, Any]:
@@ -1570,6 +1597,11 @@ def _run_foreground(
                                 task_id=task_id, session_key=session_key),
             )
             break
+        except EnvironmentConnectionError:
+            # Retrying on the same env cannot help, and swallowing it here skips the eviction in
+            # terminal_tool's handler: a remote backend that latches "unreachable" then fails every
+            # later command of the process.
+            raise
         except Exception as e:
             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
             # is not a terminal outcome; Hermes' own deadline arrives as ``hermes_timed_out``.
@@ -1662,17 +1694,17 @@ _PTY_DISABLED_REASON = (
 )
 
 
-def _degraded_result(e: EnvironmentConnectionError, task_id: Optional[str]) -> str:
+def _degraded_result(e: EnvironmentConnectionError, task_id: Optional[str], failed_env=None) -> str:
     """Infrastructure failure (SSH host down, Docker daemon unreachable), distinct
     from a nonzero exit. ``terminal.degraded_mode``: warn (default) returns a
     structured degraded result with a retry hint; fail preserves the historical
-    error+traceback result."""
+    error+traceback result. Both modes evict the possibly-broken backend so the
+    next call re-creates it."""
+    with _quiet("degraded-env eviction failed"):
+        _evict_environment_for_task(task_id, failed_env)
     if _tenv("TERMINAL_DEGRADED_MODE", "warn").strip().lower() == "fail":
         return _fatal_error_json(e)
     logger.warning("terminal backend degraded: %s", e.reason)
-    # Evict the possibly-broken backend so the next call re-creates it.
-    with _quiet("degraded-env eviction failed"):
-        _evict_environment_for_task(task_id)
     return json.dumps({
         "output": "",
         "exit_code": -1,
@@ -1722,7 +1754,7 @@ def terminal_tool(
     children (kept in a separate env cache from the configured backend).
     """
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
-    plan = None
+    plan = env = None
     try:
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
@@ -1808,7 +1840,7 @@ def terminal_tool(
     except _Rejected as r:
         return r.result_json
     except EnvironmentConnectionError as e:
-        return _metered(None if _host_local else plan, _degraded_result(e, task_id), error_class="tool_error")
+        return _metered(None if _host_local else plan, _degraded_result(e, task_id, env), error_class="tool_error")
     except Exception as e:
         return _metered(None if _host_local else plan, _fatal_error_json(e), error_class="exception")
 

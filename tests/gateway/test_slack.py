@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- AfterShip fork patch set: tests for FORK.md intents #14, #16, #17 sit next to the upstream cases they extend (shared fixtures and helpers)
 """
 Tests for Slack platform adapter.
 
@@ -11,6 +12,7 @@ We mock the slack modules at import time to avoid collection errors.
 import asyncio
 import contextlib
 import importlib
+import logging
 from importlib.machinery import PathFinder
 import os
 import socket
@@ -383,6 +385,7 @@ class TestAppMentionHandler:
         assert "reaction_removed" in registered_events
         assert "assistant_thread_started" in registered_events
         assert "assistant_thread_context_changed" in registered_events
+        assert "agent_session_stopped" in registered_events
         # Slack slash commands are registered via a single regex matcher
         # covering every COMMAND_REGISTRY entry (e.g. /hermes, /btw, /stop,
         # /model, ...) so users get native-slash parity with Discord and
@@ -1410,6 +1413,22 @@ class TestBangPrefixCommands:
 
 
     @pytest.mark.asyncio
+    async def test_native_stop_button_drives_stop_in_that_thread(self, adapter):
+        """agent_session_stopped is the Slack stop button: Slack waits in "Stopping..." until the
+        app acts, so it must reach /stop for the clicked thread, mention or not."""
+        await adapter._handle_agent_session_stopped(
+            {"type": "agent_session_stopped", "channel": "C1", "thread_ts": "1700000000.000100",
+             "user": "U_CLICKER", "event_ts": "1700000099.000200", "streaming_message_ts": []},
+            {"team_id": "T1"})
+
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert msg_event.get_command() == "stop"
+        assert msg_event.source.chat_id == "C1"
+        assert msg_event.source.thread_id == "1700000000.000100"
+        assert msg_event.source.user_id == "U_CLICKER"
+
+
+    @pytest.mark.asyncio
     async def test_mentioned_bang_command_ignores_rich_text_context(self, adapter):
         """The combined mention + composer-block path retains exact arguments."""
         evt = self._make_event(
@@ -2143,6 +2162,52 @@ class TestMessageRouting:
 
         adapter.handle_message.assert_not_called()
 
+
+    # AfterShip fork: Ally is @mentioned by Slack Workflow alerts and by other bots, under the
+    # platform's slack config (allow_bots: mentions, require_mention, strict_mention). Each upgrade
+    # must keep both reaching the handler (FORK.md #10, #26).
+    @staticmethod
+    def _platform_slack_extra(adapter):
+        adapter.config.extra.update(allow_bots="mentions", require_mention=True, strict_mention=True)
+
+    @pytest.mark.asyncio
+    async def test_workflow_post_mentioning_the_bot_is_handled(self, adapter):
+        self._platform_slack_extra(adapter)
+        event = {"subtype": "bot_message", "bot_id": "B_WORKFLOW", "text": "<@U_BOT> disk 95% on db-1",
+                 "channel": "C123", "channel_type": "channel", "ts": "123.456"}
+        await adapter._handle_slack_message(event)
+        adapter.handle_message.assert_called_once()
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert msg_event.source.is_bot and "disk 95% on db-1" in msg_event.text
+
+    @pytest.mark.asyncio
+    async def test_workflow_post_mentioning_the_bot_only_in_attachments_is_handled(self, adapter):
+        self._platform_slack_extra(adapter)
+        event = {"subtype": "bot_message", "bot_id": "B_WORKFLOW", "text": "",
+                 "attachments": [{"text": "<@U_BOT> disk 95% on db-1"}],
+                 "channel": "C123", "channel_type": "channel", "ts": "123.457"}
+        await adapter._handle_slack_message(event)
+        adapter.handle_message.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_bot_user_mentioning_the_bot_is_handled(self, adapter):
+        self._platform_slack_extra(adapter)
+        adapter._app.client.users_info = AsyncMock(
+            return_value={"user": {"is_bot": True, "profile": {"display_name": "Alert Bot"}}})
+        event = {"text": "<@U_BOT> please triage INC-42", "user": "U_PEER_BOT",
+                 "channel": "C123", "channel_type": "channel", "ts": "123.458"}
+        await adapter._handle_slack_message(event)
+        adapter.handle_message.assert_called_once()
+        msg_event = adapter.handle_message.call_args[0][0]
+        assert msg_event.source.is_bot and msg_event.text == "please triage INC-42"
+
+    @pytest.mark.asyncio
+    async def test_workflow_post_without_a_mention_is_ignored(self, adapter):
+        self._platform_slack_extra(adapter)
+        event = {"subtype": "bot_message", "bot_id": "B_WORKFLOW", "text": "disk 95% on db-1",
+                 "channel": "C123", "channel_type": "channel", "ts": "123.459"}
+        await adapter._handle_slack_message(event)
+        adapter.handle_message.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_message_edit_with_new_mention_processed(self, adapter):
@@ -4724,6 +4789,26 @@ class TestNativeTaskCardProgress:
 
         assert team_client.api_call.await_args.args[0] == "chat.stopStream"
         assert adapter._native_task_card_streams == {}
+
+    @pytest.mark.asyncio
+    async def test_bot_triggered_card_falls_back_to_own_bot_user_as_recipient(self, adapter):
+        # A bot or workflow message carries no human user id; Slack then rejects
+        # chat.startStream with missing_recipient_user_id. Slack accepts the app's
+        # own bot user (live-probed 2026-10-13), so the card still renders.
+        team_client = AsyncMock()
+        team_client.api_call.return_value = {"ts": "stream-1"}
+        adapter._team_clients["T1"] = team_client
+        adapter._team_bot_user_ids["T1"] = "UBOT_T1"
+        metadata = {"thread_id": "thread-1", "slack_team_id": "T1"}
+        tasks = [{"id": "call-1", "title": "terminal", "status": "in_progress"}]
+
+        result = await adapter.send_native_task_card_progress("C1", tasks, metadata=metadata)
+
+        assert result.success
+        start = team_client.api_call.await_args_list[0]
+        assert start.args[0] == "chat.startStream"
+        assert start.kwargs["json"]["recipient_user_id"] == "UBOT_T1"
+        assert start.kwargs["json"]["recipient_team_id"] == "T1"
 
     @pytest.mark.asyncio
     async def test_same_channel_thread_isolated_between_workspaces(self, adapter):

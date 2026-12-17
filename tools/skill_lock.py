@@ -113,10 +113,10 @@ def skill_refusal(name: str) -> str:
             f"`hermes curator unlock {name}` or the lock switch in Desktop.")
 
 
-RECORD_REFUSAL = ("skills/.usage.json holds the user's skill locks, so the agent cannot change it "
+RECORD_REFUSAL = (".skill-usage.json holds the user's skill locks, so the agent cannot change it "
                   "while any skill is locked.")
 UNREADABLE_RECORD_REFUSAL = (
-    "skills/.usage.json holds the user's skill locks but cannot be read right now ({detail}), so the "
+    ".skill-usage.json holds the user's skill locks but cannot be read right now ({detail}), so the "
     "agent cannot tell which skills are locked and refuses to change any of them. Don't retry or work "
     "around it (no copying a skill under another name); tell the user their lock record is damaged — "
     "repairing or deleting that file restores the guards.")
@@ -415,7 +415,7 @@ def _code_refusal(code: str, locked, record, cwd: str = "") -> str | None:
     home, hermes_home = os.path.expanduser("~"), str(get_hermes_home())
     text = code.replace("$HERMES_HOME", hermes_home).replace("~", home)
     skills_root = os.path.realpath(_skill_usage()._skills_dir())
-    if ".usage.json" in text:
+    if ".usage.json" in text or (record and os.path.basename(record) in text):
         return RECORD_REFUSAL
     for name, root in locked:
         rel = os.path.relpath(root, skills_root) if skills_root and _inside(root, skills_root) else ""

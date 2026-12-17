@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- AfterShip fork patch set: FORK.md intent #19, upstream PR NousResearch/hermes-agent#121986 kept in its upstream shape; drop with it once upstream merges
 """Agent-turn execution for GatewayRunner: _handle_message_with_agent, _run_agent*, proxy path,
 MCP reload. Bound onto ``GatewayRunner`` via the MRO; ``gateway.run`` internals
 are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.X")`` still works.
@@ -33,7 +34,7 @@ from gateway.response_filters import (
 )
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted, diagnostic_wake_muted
 from gateway.session import (
-    SessionSource, _session_key_namespace, build_channel_continuity_note,
+    SessionContext, SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
 )
 from gateway.session_transcript import TranscriptReadError
@@ -168,6 +169,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         _msg_start_time = time.time()
+        from agent.turn_phases import begin_turn_phases, mark_turn_phase
+        begin_turn_phases("handler_start", _quick_key)
         _platform_name = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
         logger.info(
             "inbound message: platform=%s user=%s chat=%s msg_len=%d reply_to_id=%s",
@@ -179,6 +182,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         setup, reply = await run_preagent_setup(self, event, source, _quick_key, run_generation)
         if setup is None:
             return reply
+        mark_turn_phase("preagent_setup")
         source, session_entry, session_key, prepared, _session_env_tokens, hook_ctx, channel = setup
         if hook_ctx is None:  # a heartbeat whose owner moved during setup: nothing to run
             self._clear_session_env(_session_env_tokens)
@@ -1662,6 +1666,18 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # drain), via the adapter of its OWN source: only that profile's instance holds its reaction state.
         from gateway.run_turn_followup_ack import _followup_cancel_outcome, _run_followup_processing_hook
         await _run_followup_processing_hook(_hook_adapter, _turn_event, "on_processing_start")
+        # The recursion runs in this task, where the OUTER turn's HERMES_SESSION_* binding —
+        # whoever's turn was live when the follow-up was queued — is still in effect. In a shared
+        # group/thread session the queued message can belong to a different member, so tools
+        # authorizing by HERMES_SESSION_USER_ID would decide for the wrong person (#121977).
+        # Re-bind from the follow-up's own source like the cold path (_hmwa_prepare_turn); the
+        # prompt is already built, so a minimal context carrying the env-facing fields is enough
+        # (build_session_context's connected/home lookups serve prompt rendering, not env).
+        # Upstream PR NousResearch/hermes-agent#121986, re-applied on v0.22.7 (FORK.md intent #19).
+        # Bound outside _follow_up_turn_scope: set_session_vars resets the actor and turn event, so
+        # the inner scope must be the one that binds them (incl. the carry-over event's actor).
+        followup_env_context = SessionContext(source=next_source, connected_platforms=[], home_channels={})
+        followup_env_context.session_key = next_session_key
         # The re-baseline sits inside the try: a /stop landing on its DB await must still close the marker.
         try:
             # The outer handler refreshes only after recursion. Re-baseline this session now so
@@ -1669,7 +1685,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # and rebuild the cached agent, losing the prompt prefix (#46237).
             await self._refresh_agent_cache_message_count(session_key, session_id)
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
-            with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
+            with self._session_env_scope(followup_env_context), \
+                    self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
                 # A late /steer shares the admission. The first reply can keep streaming after
                 # the steer is accepted, so close it only when the next turn actually starts.
                 if seal := getattr(turn_ctx, "seal_streamed_reply", None):

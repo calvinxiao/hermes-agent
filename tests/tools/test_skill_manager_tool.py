@@ -1546,7 +1546,7 @@ class TestLockedGuard:
         skills = self._profile(tmp_path, monkeypatch)
         with _skill_dir(skills):
             d = self._make(skills, "any-skill")
-            (skills / ".usage.json").write_text("{not json", encoding="utf-8")
+            (skills.parent / ".skill-usage.json").write_text("{not json", encoding="utf-8")  # FORK.md intent #22
             autonomous = self._bg(d, name="any-skill", **self._PATCH)
             foreground = json.loads(skill_manage(name="any-skill", **self._PATCH))
         assert autonomous["success"] is False, autonomous

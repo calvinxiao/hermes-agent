@@ -11,6 +11,7 @@ import contextlib
 import copy
 import errno
 import io
+import json
 import logging
 import os
 import queue
@@ -18,6 +19,7 @@ import sys
 import threading
 from logging.handlers import QueueHandler, QueueListener
 from pathlib import Path
+from datetime import UTC, datetime
 from time import monotonic as _monotonic
 from typing import Optional, Sequence
 
@@ -108,6 +110,7 @@ _session_context = threading.local()
 # ``%(session_tag)s`` exists on every LogRecord via _install_session_record_factory().
 _LOG_FORMAT = "%(asctime)s %(levelname)s%(session_tag)s %(name)s: %(message)s"
 _LOG_FORMAT_VERBOSE = "%(asctime)s - %(name)s - %(levelname)s%(session_tag)s - %(message)s"
+_STREAM_HANDLER_ATTR = "_hermes_stream_handler"
 
 
 # The stdout stream _line_buffer_piped_stdout() already reconfigured: setup_logging runs on every
@@ -382,6 +385,33 @@ def _adopt_secondary_home(home: Path) -> bool:
     return enable_profile_log_routing([*sorted(known), resolved])
 
 
+class GCPStructuredLogFormatter(logging.Formatter):
+    """Format records as Google Cloud Logging structured JSON."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from agent.redact import RedactingFormatter
+
+        self._redacting_formatter = RedactingFormatter("%(message)s")
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = self._redacting_formatter.format(record)
+        payload = {
+            "time": datetime.fromtimestamp(
+                record.created, UTC
+            ).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "severity": record.levelname,
+            "message": message,
+            "logger": record.name,
+            "pid": record.process,
+            "thread": record.thread,
+        }
+        session_tag = getattr(record, "session_tag", "")
+        if session_tag:
+            payload["session_id"] = session_tag.strip()[1:-1]
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 def setup_logging(
     *,
     hermes_home: Optional[Path] = None,
@@ -400,7 +430,8 @@ def setup_logging(
     global _logging_initialized
     global _fallback_warned
     home = hermes_home or get_hermes_home()
-    log_dir = mkdir_under_hermes_home(home / "logs")
+    file_enabled = _file_logging_enabled()
+    log_dir = mkdir_under_hermes_home(home / "logs") if file_enabled else home / "logs"
 
     # Stdout is block-buffered when piped (no TTY); line-buffer it so a
     # headless supervisor's log stream tracks the agent loop incrementally
@@ -413,7 +444,7 @@ def setup_logging(
     # gets routed by record home. Stacking another file handler here would hand it EVERY
     # profile's records (the handlers carry no home filter), and a duplicate writer on top of
     # an existing router.
-    if _adopt_secondary_home(home):
+    if file_enabled and _adopt_secondary_home(home):
         return log_dir
     cfg_level, cfg_max_size, cfg_backup = _read_logging_config()
     level_name = (log_level or cfg_level or "INFO").upper()
@@ -424,6 +455,9 @@ def setup_logging(
     from agent.redact import RedactingFormatter  # lazy: circular at module load
 
     root = logging.getLogger()
+
+    if _gcp_json_logging_enabled() or not file_enabled:
+        _add_stream_handler(root, level)
 
     # (filename, level, max_bytes, backup_count, component) — a component gates
     # the file on ``mode`` and restricts it to that component's logger prefixes.
@@ -471,6 +505,12 @@ def setup_verbose_logging() -> None:
 
     if any(getattr(h, "_hermes_verbose", False) for h in root.handlers):
         return
+    configured = get_stream_handler()
+    if configured is not None:
+        configured.setLevel(logging.DEBUG)
+        if root.level > logging.DEBUG:
+            root.setLevel(logging.DEBUG)
+        return
     handler = logging.StreamHandler(_safe_stderr())
     handler.setLevel(logging.DEBUG)
     handler.setFormatter(RedactingFormatter(_LOG_FORMAT_VERBOSE, datefmt="%H:%M:%S"))
@@ -482,6 +522,32 @@ def setup_verbose_logging() -> None:
     _quiet_noisy_loggers()
     # rex-deploy at INFO for sandbox status.
     logging.getLogger("rex-deploy").setLevel(logging.INFO)
+
+
+def get_stream_handler() -> Optional[logging.Handler]:
+    """Return Hermes' configured stderr handler, if one is installed."""
+    return next(
+        (h for h in logging.getLogger().handlers if getattr(h, _STREAM_HANDLER_ATTR, False)),
+        None,
+    )
+
+
+def _add_stream_handler(logger: logging.Logger, level: int) -> None:
+    """Attach the configured stderr handler once, alongside optional file logs."""
+    existing = get_stream_handler()
+    if existing is not None:
+        existing.setLevel(level)
+        return
+    handler = logging.StreamHandler(_safe_stderr())
+    handler.setLevel(level)
+    if _gcp_json_logging_enabled():
+        handler.setFormatter(GCPStructuredLogFormatter())
+    else:
+        from agent.redact import RedactingFormatter
+
+        handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
+    setattr(handler, _STREAM_HANDLER_ATTR, True)
+    logger.addHandler(handler)
 
 
 def _quietly(fn) -> None:
@@ -1106,6 +1172,8 @@ def _add_rotating_handler(
     log_filter: Optional[logging.Filter] = None,
 ) -> None:
     """Register a queued ``RotatingFileHandler`` for *path*; idempotent per resolved path."""
+    if not _file_logging_enabled():
+        return
     resolved = path.resolve()
     for existing in _queued_file_handlers:
         # Already attached directly, or already covered by the profile router — for its default
@@ -1139,8 +1207,8 @@ def _add_rotating_handler(
     _register_queued_handler(handler)
 
 
-def _read_logging_config():
-    """Best-effort read of ``logging.*`` from config.yaml."""
+def _read_logging_settings() -> dict:
+    """Best-effort read of the ``logging.*`` mapping from config.yaml (managed overlay applied)."""
     try:
         # Prefer the shared effective-config cache (managed overlay included, so an administrator
         # can pin logging.*) so this reuses hermes_cli.main's early parse (one config.yaml parse
@@ -1148,15 +1216,29 @@ def _read_logging_config():
         try:
             from hermes_cli.config_effective import load_user_config_effective
             cfg = load_user_config_effective(get_config_path())
-        except Exception:
+        except Exception:  # health: allow BLE001 -- fall back to a direct parse; logging is not set up yet, so there is nothing to log to
             from hermes_cli.config_backend import config_exists, read_config_doc
             config_path = get_config_path()
             cfg = (read_config_doc(config_path) or {}) if config_exists(config_path) else {}
         if not cfg:
-            return (None, None, None)
+            return {}
+        # adopt upstream: load_user_config_effective already applies the managed
+        # overlay, so the fork's explicit apply_managed_overlay call is gone.
         log_cfg = cfg.get("logging", {})
-        if isinstance(log_cfg, dict):
-            return (log_cfg.get("level"), log_cfg.get("max_size_mb"), log_cfg.get("backup_count"))
-    except Exception:
-        pass
-    return (None, None, None)
+        return log_cfg if isinstance(log_cfg, dict) else {}
+    except Exception:  # health: allow BLE001 -- best-effort read during logging bootstrap; defaults apply and there is no logger yet
+        return {}
+
+
+def _read_logging_config():
+    """Best-effort read of ``logging.*`` from config.yaml."""
+    log_cfg = _read_logging_settings()
+    return (log_cfg.get("level"), log_cfg.get("max_size_mb"), log_cfg.get("backup_count"))
+
+
+def _gcp_json_logging_enabled() -> bool:
+    return _read_logging_settings().get("format") == "gcp_json"
+
+
+def _file_logging_enabled() -> bool:
+    return _read_logging_settings().get("file_enabled", True) is not False

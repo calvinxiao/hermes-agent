@@ -330,7 +330,10 @@ class SessionLifecycleMixin(SessionStoreHost):
             entry.resume_pending = True
             entry.resume_reason = reason
             entry.last_resume_marked_at = _now()
-        return self._update_entry(session_key, _apply)
+        # AfterShip fork #35: one row, not the whole routing index. Shutdown marks every running
+        # session twice, serially; a full rewrite per mark took 1.4-2.4s on a ~6k-route home and
+        # ran past the 60s shutdown watchdog before any agent was interrupted.
+        return self._update_entry_metadata(session_key, _apply)
 
     def clear_resume_pending(self, session_key: str) -> bool:
         """Clear the resume-pending flag after a successful resumed turn; True if cleared."""

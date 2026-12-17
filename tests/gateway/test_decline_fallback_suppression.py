@@ -186,7 +186,7 @@ class _CardAdapter:
         return self._progress_result
 
 
-def _card_runner(adapter: _CardAdapter):
+def _card_runner(adapter: _CardAdapter, *, tool_progress_enabled: bool = True):
     from gateway.run_turn_runner import TurnRunner
 
     runner = object.__new__(TurnRunner)
@@ -194,6 +194,7 @@ def _card_runner(adapter: _CardAdapter):
         source=SimpleNamespace(chat_id="C1", platform="slack"),
         _progress_reply_to=None,
         _progress_metadata={},
+        tool_progress_enabled=tool_progress_enabled,
     )
 
     async def _fallback(st):
@@ -209,6 +210,8 @@ def _card_state(adapter: _CardAdapter):
         native_failed=False,
         publication_suppressed=False,
         visible_tasks=lambda: [{"text": "step"}],
+        title=lambda: "title",
+        mark_published=lambda: None,
         fallback_text=lambda: "step",
         adapter=adapter,
     )
@@ -270,6 +273,19 @@ def test_ORDINARY_failure_still_falls_back_on_every_later_update():
     asyncio.run(runner._task_card_publish(st))
 
     assert len(adapter.fallbacks) == 2
+
+
+def test_ORDINARY_failure_stays_silent_on_every_update_when_text_progress_is_off():
+    adapter = _CardAdapter(SendResult(success=False, error="slack 500"))
+    runner = _card_runner(adapter, tool_progress_enabled=False)
+    st = _card_state(adapter)
+
+    asyncio.run(runner._task_card_publish(st))
+    asyncio.run(runner._task_card_publish(st))
+
+    assert adapter.fallbacks == []
+    assert st.native_failed is True
+    assert st.publication_suppressed is True
 
 
 # ── the edit lane (round 6): one dropped raw_response, three leaks ──────────

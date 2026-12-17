@@ -410,12 +410,16 @@ def _approval_paths_by_key(home: str) -> dict[str, str]:
     return paths
 
 
-def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
+def _classify_write_denial(path: str, *, entry: bool = False, check_safe_root: bool = True) -> Optional[str]:
     """Return a credential, safe-root, device, or NT-namespace denial, else None.
 
     ``entry=True`` is for ops that unlink/rename the directory entry itself (a
     symlink, not its target): the entry — parent realpath'd, final component
-    kept — is vetted as well as the target it resolves to."""
+    kept — is vetted as well as the target it resolves to.
+
+    ``check_safe_root=False`` skips HERMES_WRITE_SAFE_ROOT: remote/container
+    backends write into a sandbox filesystem where a host-side root is meaningless.
+    """
     # NT/device-namespace check runs on the RAW string, before realpath():
     # resolving such a path is itself the NTLM-leak trigger, and namespace
     # prefixes defeat string-prefix denylist comparison after normalization.
@@ -433,17 +437,17 @@ def _classify_write_denial(path: str, *, entry: bool = False) -> Optional[str]:
 
     if is_protected_path(path) or (entry and is_protected_path(path, follow=False)):
         return "credential"
-    denial = _classify_resolved_write_denial(homes, resolved)
+    denial = _classify_resolved_write_denial(homes, resolved, check_safe_root=check_safe_root)
     if denial or not entry:
         return denial
     parent, leaf = split_entry(os.path.expanduser(str(path)))
     from terminal_backends.hosted_scope import sandbox_lexical_path
     lexical_parent = sandbox_lexical_path(parent or ".")
     entry_path = os.path.join(lexical_parent if lexical_parent is not None else os.path.realpath(parent or "."), leaf)
-    return _classify_resolved_write_denial(homes, entry_path)
+    return _classify_resolved_write_denial(homes, entry_path, check_safe_root=check_safe_root)
 
 
-def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[str]:
+def _classify_resolved_write_denial(homes: set[str], resolved: str, *, check_safe_root: bool = True) -> Optional[str]:
     """Credential / protected-subpath / safe-root verdict for an already-resolved path."""
     if is_pseudo_filesystem_write_path(resolved):
         return "device"
@@ -467,7 +471,7 @@ def _classify_resolved_write_denial(homes: set[str], resolved: str) -> Optional[
                     return "credential"
 
     safe_roots = get_safe_write_roots()
-    if safe_roots and not any(_is_under(resolved, root) for root in safe_roots):
+    if check_safe_root and safe_roots and not any(_is_under(resolved, root) for root in safe_roots):
         return "safe_root"
 
     return None
@@ -478,10 +482,11 @@ def is_write_denied(path: str) -> bool:
     return _classify_write_denial(path) is not None
 
 
-def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = False) -> Optional[str]:
+def get_write_denied_error(path: str, *, verb: str = "Write", entry: bool = False,
+                           check_safe_root: bool = True) -> Optional[str]:
     """Return a user/model-facing error when writes to ``path`` are blocked
-    (``entry``: see :func:`_classify_write_denial`)."""
-    denial = _classify_write_denial(path, entry=entry)
+    (``entry``, ``check_safe_root``: see :func:`_classify_write_denial`)."""
+    denial = _classify_write_denial(path, entry=entry, check_safe_root=check_safe_root)
     if denial == "safe_root":
         roots_display = os.pathsep.join(sorted(get_safe_write_roots()))
         return (

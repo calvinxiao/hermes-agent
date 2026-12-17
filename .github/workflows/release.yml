@@ -1,0 +1,265 @@
+name: Release
+
+# Pushing a tag builds the agent image for linux/amd64 and linux/arm64 on
+# native runners, then joins the two per-arch manifests into a single
+# multi-arch tag on GHCR.
+#
+# docker.yml (build + docker integration tests, then publish to Docker Hub)
+# is gated on ``github.repository == 'NousResearch/hermes-agent'`` and never
+# runs in this fork, so release images had to be built by hand. This workflow
+# is the fork's own publish path and is independent of it: docker.yml fires on
+# pull_request / push-to-main / release-published, this one only on tag pushes.
+
+# Only fork release tags: the upstream version plus our iteration, v0.23.0-1.
+# Any tag used to build and move latest: archive/* backup tags shipped
+# September code as latest. Upstream's own tags (v0.23.0,
+# v0.23.0+canary.<ts>) have no -<digit> suffix and never match.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9]+*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # GHCR rejects uppercase repository paths, so this is spelled out rather
+  # than derived from ${{ github.repository }}.
+  IMAGE_NAME: ghcr.io/aftership/hermes-agent
+
+# Never cancel a release in flight: a half-pushed manifest list is worse than
+# two sequential runs.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Same hadolint + shellcheck pass the PR lane runs, so a tag can't ship an
+  # image whose build inputs wouldn't survive CI.
+  lint:
+    if: github.repository == 'AfterShip/hermes-agent'
+    uses: ./.github/workflows/docker-lint.yml
+
+  build:
+    name: Push ${{ matrix.arch }} by digest
+    needs: [lint]
+    if: github.repository == 'AfterShip/hermes-agent'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          # ubuntu-24.04-arm on a private repository requires a GitHub Team or
+          # Enterprise plan.
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # Retry once on transient registry / buildkit pull failures (connection
+      # reset, auth token timeout, rate limiting). The action generates a
+      # unique builder name per invocation, so the retry doesn't collide with
+      # the failed first attempt. Refs: docker/setup-buildx-action#510
+      - name: Set up Docker Buildx
+        id: buildx
+        continue-on-error: true
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Set up Docker Buildx (retry)
+        if: steps.buildx.outcome == 'failure'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Dockerfile's HERMES_PLUGINS_IMAGE default is the Artifact Registry
+      # copy that App Center builds pull. Actions has no GCP identity and that
+      # copy is amd64-only, so take the same tag from the multi-arch GHCR
+      # mirror.
+      - name: Resolve plugins image
+        id: plugins
+        run: |
+          set -euo pipefail
+          default="$(sed -n 's/^ARG HERMES_PLUGINS_IMAGE=//p' Dockerfile)"
+          tag="${default##*/hermes-plugins:}"
+          if [ -z "$default" ] || [ "$tag" = "$default" ]; then
+            echo "::error::no hermes-plugins tag in the Dockerfile's ARG HERMES_PLUGINS_IMAGE"
+            exit 1
+          fi
+          echo "image=ghcr.io/aftership/hermes-plugins:${tag}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      # GITHUB_TOKEN gets 403 on the hermes-plugins package, and Docker keeps
+      # one credential per registry host, so the GITHUB_TOKEN login above can't
+      # be swapped out: the build still pushes to ghcr.io with it. skopeo pulls
+      # the layer with RESTRICTED_REPO_TOKEN into a local OCI layout instead,
+      # and the build reads it from there through build-contexts.
+      - name: Fetch plugins image
+        id: plugins_oci
+        env:
+          IMAGE: ${{ steps.plugins.outputs.image }}
+          TAG: ${{ steps.plugins.outputs.tag }}
+          TOKEN: ${{ secrets.RESTRICTED_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          auth="$RUNNER_TEMP/plugins-auth.json"
+          printf '%s' "$TOKEN" | skopeo login ghcr.io --username x-access-token --password-stdin --authfile "$auth"
+          skopeo copy --all --authfile "$auth" "docker://${IMAGE}" "oci:${RUNNER_TEMP}/hermes-plugins:${TAG}"
+          rm -f "$auth"
+          echo "layout=oci-layout://${RUNNER_TEMP}/hermes-plugins:${TAG}" >> "$GITHUB_OUTPUT"
+
+      # Pushed by digest only — no per-arch tags are created. The merge job
+      # assembles the user-facing tags from the digests collected here.
+      #
+      # provenance: false keeps each digest a plain image manifest, so the
+      # merged manifest list stays flat.
+      #
+      # Layer cache lives in the registry rather than the GitHub Actions cache:
+      # the image is >5GB, tag pushes are rare, and gha entries are evicted
+      # after a week of disuse, so a release would almost always cold-build.
+      - name: Build and push by digest (${{ matrix.arch }})
+        id: build
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: |
+            HERMES_GIT_SHA=${{ github.sha }}
+            HERMES_PLUGINS_IMAGE=${{ steps.plugins.outputs.image }}
+          build-contexts: ${{ steps.plugins.outputs.image }}=${{ steps.plugins_oci.outputs.layout }}
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:cache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:cache-${{ matrix.arch }},mode=max
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Stitch both per-arch digests into a single tagged multi-arch manifest.
+  # Registry-side only — no building, no layer re-push — so it runs in
+  # about half a minute.
+  merge:
+    name: Push multi-arch manifest
+    needs: [build]
+    if: github.repository == 'AfterShip/hermes-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        id: buildx
+        continue-on-error: true
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Set up Docker Buildx (retry)
+        if: steps.buildx.outcome == 'failure'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Semver reads the -1 in v0.23.0-1 as a pre-release, so metadata-action
+      # cannot tell a release from v0.23.0-1-rc.1; match the shape here.
+      - name: Classify tag
+        id: release
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+            echo "final=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "final=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # v0.23.0-1 yields v0.23.0-1 and latest; a pre-release such as
+      # v0.23.0-2-rc.1 yields only its own tag. A manual workflow_dispatch off
+      # a branch yields sha-<full> only and cannot move latest.
+      - name: Compute tags
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ steps.release.outputs.final == 'true' }}
+            type=sha,format=long,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          tags=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            tags+=(-t "$tag")
+          done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "::error::metadata-action produced no tags"
+            exit 1
+          fi
+          digests=()
+          for digest_file in *; do
+            digests+=("${IMAGE_NAME}@sha256:${digest_file}")
+          done
+          # Retry: registry API plus just-pushed digest eventual consistency
+          # can transiently fail the create; the operation is idempotent.
+          for i in 1 2 3; do
+            if docker buildx imagetools create "${tags[@]}" "${digests[@]}"; then
+              break
+            fi
+            if [ "$i" = 3 ]; then
+              echo "::error::imagetools create failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::imagetools create failed (attempt $i); retrying in 20s"
+            sleep 20
+          done
+
+      - name: Inspect manifest list
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "${IMAGE_NAME}:${VERSION}"

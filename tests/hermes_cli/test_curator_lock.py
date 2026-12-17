@@ -1,6 +1,6 @@
 """`hermes curator lock|unlock` (#25083, #140332): a per-profile user declaration that the
 autonomous passes may not change a skill's content. The flag lives beside ``pinned`` in the
-active profile's ``skills/.usage.json``; ``curator status`` lists it."""
+active profile's usage sidecar (``.skill-usage.json`` in the fork, FORK.md intent #22); ``curator status`` lists it."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _run(cli, *argv):
 
 
 def _sidecar(skills: Path) -> dict:
-    path = skills / ".usage.json"
+    path = skills.parent / ".skill-usage.json"  # FORK.md intent #22
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
@@ -105,7 +105,7 @@ def test_lock_commands_refuse_to_rewrite_a_damaged_record(lock_env):
     their errors name the damage, not another cause (#147986)."""
     env = lock_env
     _make_skill(env["skills"], "coding-standards")
-    record = env["skills"] / ".usage.json"
+    record = env["skills"].parent / ".skill-usage.json"  # FORK.md intent #22
     record.write_text('{"coding-standards": {"locked": true}', encoding="utf-8")
     for verb in ("unlock", "pin"):
         code, out = _run(env["cli"], verb, "coding-standards")

@@ -480,6 +480,7 @@ class _ThreadedProcessHandle:
         self._cancel_fn = cancel_fn
         self._done = threading.Event()
         self._returncode: int | None = None
+        self._error: Exception | None = None
 
         # Pipe for stdout — the drain thread in _wait_for_process reads the read end.
         read_fd, write_fd = os.pipe()
@@ -494,7 +495,8 @@ class _ThreadedProcessHandle:
                     os.write(self._write_fd, output.encode("utf-8", errors="replace"))
                 except OSError:
                     pass
-            except Exception:
+            except Exception as exc:  # health: allow BLE001 -- worker-thread boundary: parked for the caller; _wait_for_process re-raises connection errors, anything else surfaces as exit code 1 (FORK.md intent #7)
+                self._error = exc
                 self._returncode = 1
             finally:
                 try:
@@ -504,6 +506,13 @@ class _ThreadedProcessHandle:
                 self._done.set()
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    @property
+    def error(self) -> Exception | None:
+        """Exception raised by ``exec_fn``, parked here because the worker thread
+        cannot propagate it. ``_wait_for_process`` re-raises only connection-class
+        failures; anything else stays a plain ``returncode=1``."""
+        return self._error
 
     @property
     def stdout(self):

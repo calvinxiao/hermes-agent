@@ -59,10 +59,16 @@ _UPDATE_CONSUMER_LANES = {
     "catalog-tests": ("catalog",),
 }
 
+# AfterShip fork (FORK.md intent #20): every job of these lanes needs an upstream-only larger
+# runner and is gated on the repository, so outside upstream the lane reports "skipped".
+UPSTREAM_REPOSITORY = "NousResearch/hermes-agent"
+FORK_GATED_LANES = frozenset(("tests", "tests-os", "e2e-desktop-update"))
+
 
 def evaluate_gate(
     needs: dict[str, dict[str, Any]] | None,
     release: bool = False,
+    upstream: bool = True,
 ) -> dict[str, Any]:
     """Verdict for a ``needs`` context; see the module docstring.
 
@@ -75,6 +81,8 @@ def evaluate_gate(
     lanes = (entries.get("detect") or {}).get("outputs") or {}
     required = {job for job, keys in _UPDATE_CONSUMER_LANES.items()
                 if any(lanes.get(key) in ("true", True) for key in keys)}
+    if not upstream:
+        required -= FORK_GATED_LANES
     if not entries:
         failed.append("<no-needs>")
     failed.extend(required - entries.keys())
@@ -230,7 +238,8 @@ def main(argv: list[str] | None = None, fetch: Callable[[str], Any] = _github_ge
         parser.error("--allow-superseded never applies to release runs")
 
     needs = json.load(sys.stdin)
-    verdict = evaluate_gate(needs, release=args.release)
+    upstream = os.environ.get("GITHUB_REPOSITORY", UPSTREAM_REPOSITORY) == UPSTREAM_REPOSITORY
+    verdict = evaluate_gate(needs, release=args.release, upstream=upstream)
     compact = compact_results(needs)
 
     output_file = os.environ.get("GITHUB_OUTPUT")

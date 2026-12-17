@@ -1025,3 +1025,30 @@ def needs_workspace_member(
         target_env=target_env,
         allow_marker_skip=allow_marker_skip,
     ).needs_member
+
+
+def bundled_backend_requirements(project_root: Path) -> tuple[str, ...]:
+    """Requirements of the bundled plugins hermes loads without a selection.
+
+    ``kind: backend`` plugins are auto-loaded whether or not a home's
+    ``plugins.enabled`` names them, so config discovery never carries them into a
+    dependency generation and the sealed image venv is the only place their
+    dependencies exist. Selecting a generation replaces that venv's site-packages,
+    which left the backend importing nothing. These ride outside the workspace
+    resolve on purpose: one member's ``requires-python`` cap fails the whole lock,
+    while a plain requirement install keeps working across interpreter versions.
+    """
+    requirements: list[str] = []
+    plugins = Path(project_root) / "plugins"
+    try:
+        entries = sorted(path for path in plugins.iterdir() if path.is_dir())
+    except FileNotFoundError:
+        return ()
+    for plugin_dir in entries:
+        declaration = read_python_declaration(plugin_dir)
+        if declaration.manifest.get("kind") != "backend":
+            continue
+        for requirement in declaration.install_requirements:
+            if requirement not in requirements:
+                requirements.append(requirement)
+    return tuple(requirements)

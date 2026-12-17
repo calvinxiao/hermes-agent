@@ -110,3 +110,27 @@ def test_cache_key_is_per_config_path(tmp_path, monkeypatch):
     # And switching back still works — both entries coexist in the cache.
     monkeypatch.setenv("HERMES_HOME", str(home_a))
     assert get_external_skills_dirs() == [ext_a.resolve()]
+
+
+def test_symlink_switch_followed_without_config_change(tmp_path, monkeypatch):
+    """A ``current`` symlink switched to a new release is followed on the next call."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    old, new = tmp_path / "releases" / "old", tmp_path / "releases" / "new"
+    old.mkdir(parents=True)
+    new.mkdir()
+    current = tmp_path / "current"
+    current.symlink_to("releases/old")
+    (home / "config.yaml").write_text(
+        f"skills:\n  external_dirs:\n    - {current}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _external_dirs_cache_clear()
+
+    assert get_external_skills_dirs() == [old.resolve()]
+
+    tmp = tmp_path / "current.tmp"
+    tmp.symlink_to("releases/new")
+    os.replace(tmp, current)
+
+    assert get_external_skills_dirs() == [new.resolve()]
+    _external_dirs_cache_clear()

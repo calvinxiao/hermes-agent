@@ -40,7 +40,7 @@ def _polluted_launch_env(monkeypatch, tmp_path):
     monkeypatch.setenv("TERMINAL_DOCKER_VOLUMES", _LAUNCH_VOLUMES)
     monkeypatch.setenv("TERMINAL_DOCKER_SHARED_CONTAINER_KEY", "alpha-shared")
     monkeypatch.setenv("TERMINAL_SSH_HOST", "10.10.0.103")
-    monkeypatch.setattr("agent.secret_scope.build_profile_secret_scope", lambda _h: {})
+    monkeypatch.setattr("agent.secret_scope.build_profile_secret_scope", lambda _h, **_kw: {})
     monkeypatch.setattr("hermes_cli.env_loader.hydrate_profile_secret_sources", lambda _h: None)
     import tools.terminal_tool as tt
 
@@ -211,6 +211,160 @@ def test_tui_and_cron_boundaries_bind_and_reset(tmp_path):
     with install_and_reset_profile_terminal_scope(home):  # cron fire helper
         assert terminal_env("TERMINAL_ENV") == "local"
     assert get_terminal_scope() is None
+
+
+def _freeze_launch_env(monkeypatch):
+    """Pin the launch snapshot to the current env (``capture_launch_env`` freezes once)."""
+    import tui_gateway.launch_profile_policy as lpp
+
+    monkeypatch.setattr(lpp, "_snapshot", dict(os.environ), raising=False)
+
+
+def test_process_home_keeps_env_only_terminal_keys(tmp_path, monkeypatch):
+    """A TERMINAL_* key the deployment injects outside .env/config.yaml must survive a scope
+    bound for the process home.
+
+    agent-platform#206: TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN arrives as a K8s Secret, and a
+    bound scope resolves only its policy. cron/scheduler.py bound the scope with no launch
+    overlay, so the token resolved to "" and the gke_sandbox plugin sent no Authorization
+    header — every cron sandbox command got a 401 from the sandbox router.
+    """
+    from terminal_backends.terminal_scope import install_and_reset_profile_terminal_scope
+
+    launch_home = tmp_path / ".hermes"
+    # A module-level home resolver in this suite may already have created $HERMES_HOME.
+    launch_home.mkdir(exist_ok=True)
+    (launch_home / "config.yaml").write_text(
+        "terminal:\n  backend: gke_sandbox\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.setenv("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "router-token")
+    _freeze_launch_env(monkeypatch)
+
+    with install_and_reset_profile_terminal_scope(launch_home):
+        assert terminal_env("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN") == "router-token"
+        assert terminal_env("TERMINAL_ENV") == "gke_sandbox"
+    assert get_terminal_scope() is None
+
+
+def test_env_only_launch_keys_never_leak_to_a_routed_profile(tmp_path, monkeypatch):
+    """The same key must stay invisible to a routed profile. Borrowing the launch process's
+    env-only policy is the cross-profile leak the scope exists to close."""
+    from terminal_backends.terminal_scope import install_and_reset_profile_terminal_scope
+
+    monkeypatch.setenv("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "router-token")
+    _freeze_launch_env(monkeypatch)
+    routed = _profile(tmp_path, "qa", "terminal:\n  backend: local\n")
+
+    with install_and_reset_profile_terminal_scope(routed):
+        assert terminal_env("TERMINAL_ENV") == "local"
+        assert terminal_env("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "") == ""
+
+
+def test_gateway_profile_runtime_scope_keeps_process_home_env_only_keys(tmp_path, monkeypatch):
+    """Cron session turns (gateway/session_cron.py) bind through ``_profile_runtime_scope`` even on
+    a single-profile gateway. v0.23.4-2 built that policy with no launch overlay, so the router
+    token was dropped and every cron sandbox command got a 401 (Zest, 2026-12-01)."""
+    from gateway.run import _profile_runtime_scope
+
+    launch_home = tmp_path / ".hermes"
+    launch_home.mkdir(exist_ok=True)
+    (launch_home / "config.yaml").write_text(
+        "terminal:\n  backend: gke_sandbox\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.setenv("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "router-token")
+    _freeze_launch_env(monkeypatch)
+
+    with _profile_runtime_scope(launch_home):
+        assert terminal_env("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN") == "router-token"
+        assert terminal_env("TERMINAL_ENV") == "gke_sandbox"
+
+
+def test_gateway_profile_runtime_scope_never_leaks_launch_keys_to_a_routed_profile(tmp_path, monkeypatch):
+    from gateway.run import _profile_runtime_scope
+
+    monkeypatch.setenv("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "router-token")
+    _freeze_launch_env(monkeypatch)
+    routed = _profile(tmp_path, "qa", "terminal:\n  backend: local\n")
+
+    with _profile_runtime_scope(routed):
+        assert terminal_env("TERMINAL_ENV") == "local"
+        assert terminal_env("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "") == ""
+
+
+def test_session_policy_keeps_process_home_env_only_keys_private(tmp_path, monkeypatch):
+    """A dashboard session freezes its terminal policy in ``build_policy``. v0.23.5-5 built it with
+    no launch overlay, so the router token was dropped and every dashboard sandbox command got a
+    401. The token must reach the policy only as a private secret, never in ``terminal_json``."""
+    from gateway.session_policy import build_policy
+
+    launch_home = tmp_path / ".hermes"
+    launch_home.mkdir(exist_ok=True)
+    (launch_home / "config.yaml").write_text("terminal:\n  backend: gke_sandbox\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.setenv("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "router-token")
+    _freeze_launch_env(monkeypatch)
+
+    private = {}
+    policy = build_policy({"source": "cli", "cwd": str(tmp_path), "model": "m"}, {}, private_secrets=private)
+
+    assert private[(None, "TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN")] == "router-token"
+    assert "router-token" not in policy.terminal_json
+
+
+def test_session_policy_never_leaks_launch_keys_to_a_routed_profile(tmp_path, monkeypatch):
+    import hermes_constants
+    from gateway.session_policy import build_policy
+
+    monkeypatch.setenv("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "router-token")
+    _freeze_launch_env(monkeypatch)
+    routed = _profile(tmp_path, "qa", "terminal:\n  backend: local\n")
+    monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: routed)
+
+    private = {}
+    build_policy({"source": "cli", "cwd": str(tmp_path), "model": "m"}, {}, private_secrets=private)
+
+    assert (None, "TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN") not in private
+
+
+def test_session_policy_follows_process_home_dotenv_edits(tmp_path, monkeypatch):
+    """The launch env freezes AFTER the home ``.env`` was published into ``os.environ``. As an
+    overlay that copy shadowed the ``.env`` itself: an edited or deleted ``TERMINAL_*`` line kept
+    its launch value until restart. The env-only router token must still survive."""
+    from hermes_cli import env_loader
+    import tui_gateway.launch_profile_policy as lpp
+    from gateway.session_policy import build_policy
+
+    launch_home = tmp_path / ".hermes"
+    launch_home.mkdir(exist_ok=True)
+    (launch_home / "config.yaml").write_text("terminal:\n  backend: ssh\n", encoding="utf-8")
+    env_file = launch_home / ".env"
+    env_file.write_text("TERMINAL_SSH_HOST=old-host\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launch_home))
+    monkeypatch.setenv("TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN", "router-token")
+    monkeypatch.delenv("TERMINAL_SSH_HOST", raising=False)
+    monkeypatch.setattr(env_loader, "_DOTENV_PUBLISHED", {})
+    monkeypatch.setattr(env_loader, "_LOADED_DOTENV_KEYS", set())
+    env_loader._load_dotenv_with_fallback(env_file, override=True)
+    _freeze_launch_env(monkeypatch)
+    monkeypatch.setattr(lpp, "_snapshot_dotenv_record", env_loader.dotenv_publication_record())
+    monkeypatch.setattr(lpp, "_source_writes", {})
+
+    def session():
+        private = {}
+        policy = build_policy({"source": "cli", "cwd": str(tmp_path), "model": "m"}, {},
+                              private_secrets=private)
+        return json.loads(policy.terminal_json), private
+
+    env_file.write_text("TERMINAL_SSH_HOST=new-host\n", encoding="utf-8")
+    terminal, private = session()
+    assert terminal["TERMINAL_SSH_HOST"] == "new-host"
+    assert private[(None, "TERMINAL_GKE_SANDBOX_ROUTER_AUTH_TOKEN")] == "router-token"
+
+    env_file.write_text("", encoding="utf-8")
+    terminal, _private = session()
+    assert terminal.get("TERMINAL_SSH_HOST", "") != "old-host"
 
 
 def test_config_list_and_dict_values_are_json_not_repr(tmp_path):

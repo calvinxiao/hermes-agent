@@ -1,6 +1,6 @@
 """Verification-loop helpers for the ``pre_verify`` round-end gate.
 
-After code edits the loop fires ``pre_verify`` (directives resolved by
+After code edits (or on any turn, with ``agent.pre_verify_on_readonly_turns``) the loop fires ``pre_verify`` (directives resolved by
 :func:`hermes_cli.plugins.get_pre_verify_continue_message`). The shipped coding
 guidance rides on the evidence-based verification-stop nudge rather than a second
 default stop gate, so default token cost stays tied to the "missing verification
@@ -34,6 +34,12 @@ def max_verify_nudges(config: Optional[dict[str, Any]] = None) -> int:
         return DEFAULT_MAX_VERIFY_NUDGES
 
 
+def pre_verify_on_readonly_turns(config: Optional[dict[str, Any]] = None) -> bool:
+    """``agent.pre_verify_on_readonly_turns``: also fire ``pre_verify`` on turns that edited no
+    file, for hooks that police read-only work (an investigation that stops before reading)."""
+    return is_truthy_value(_agent_cfg(config).get("pre_verify_on_readonly_turns"), default=False)
+
+
 def coding_verify_guidance(config: Optional[dict[str, Any]] = None) -> Optional[str]:
     """Return the optional guidance appended to verification-stop nudges."""
     if not is_truthy_value(_agent_cfg(config).get("verify_guidance", True), default=True):
@@ -53,4 +59,7 @@ def _agent_cfg(config: Optional[dict[str, Any]]) -> dict[str, Any]:
     return agent_cfg if isinstance(agent_cfg, dict) else {}
 
 
-__all__ = ["CODING_VERIFY_GUIDANCE", "DEFAULT_MAX_VERIFY_NUDGES", "coding_verify_guidance", "max_verify_nudges"]
+__all__ = [
+    "CODING_VERIFY_GUIDANCE", "DEFAULT_MAX_VERIFY_NUDGES", "coding_verify_guidance", "max_verify_nudges",
+    "pre_verify_on_readonly_turns",
+]

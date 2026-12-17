@@ -324,9 +324,23 @@ def install_and_reset_profile_terminal_scope(
     hermes_home: Any, *, prepared: Optional[dict[str, str]] = None) -> Iterator[None]:
     """Install the profile's terminal policy for a bounded turn/fire. Never raises. *prepared* is a
     ``prepare_profile_terminal_scope`` result built earlier (off the loop); without it the policy is
-    built here."""
-    token = (set_terminal_scope(prepared, profile_home=hermes_home) if prepared is not None
-             else install_profile_terminal_scope(hermes_home))
+    built here.
+
+    The bound scope resolves ONLY its policy, never ``os.environ``, so when *hermes_home* is this
+    process's own home the launch process's env-only ``TERMINAL_*`` keys are merged back in
+    (``launch_terminal_env_for``). Without them a key the deployment injects outside
+    ``.env``/``config.yaml`` vanishes for every boundary bound here (cron fires, the multiplexed
+    gateway's launch-profile turns), which is what made cron sandbox commands 401. A routed
+    profile never inherits the launch process's keys.
+    """
+    if prepared is not None:
+        token = set_terminal_scope(prepared, profile_home=hermes_home)
+    else:
+        # health: allow PLC0415 -- tui_gateway sits above terminal_backends; a module-top import would invert the layering
+        from tui_gateway.launch_profile_policy import launch_terminal_env_for
+
+        token = install_profile_terminal_scope(
+            hermes_home, env_overlay=launch_terminal_env_for(hermes_home))
     try:
         yield
     finally:

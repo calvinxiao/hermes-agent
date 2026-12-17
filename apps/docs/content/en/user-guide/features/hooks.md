@@ -881,7 +881,7 @@ def register(ctx):
 
 ### `pre_verify`
 
-Fires **once per turn when the agent edited code**, just before it finishes (after the built-in verify-on-stop guard). This is a user/plugin policy gate: a callback can keep the agent going — run a check, defer it, tidy the diff — instead of letting it stop.
+Fires **once per turn when the agent edited code**, just before it finishes (after the built-in verify-on-stop guard). With `agent.pre_verify_on_readonly_turns: true` it fires on every turn, edits or not, so a hook can check read-only work too (an investigation that names a gap it never tried to read). This is a user/plugin policy gate: a callback can keep the agent going — run a check, defer it, tidy the diff — instead of letting it stop.
 
 Hermes' shipped verification guidance is not a default `pre_verify` hook. It is appended to the evidence-based verify-on-stop nudge when edited code lacks fresh verification evidence, so it does not create a second default continuation path. Set `agent.verify_guidance: false` to keep that built-in evidence nudge terse.
 
@@ -900,11 +900,11 @@ def my_callback(session_id: str, platform: str, model: str, coding: bool,
 | `coding` | `bool` | Whether the turn is in the coding posture (in a code workspace) — scope your hook on this |
 | `attempt` | `int` | How many times this turn has already been nudged (0 on the first) — self-throttle on this |
 | `final_response` | `str` | The answer the agent is about to deliver |
-| `changed_paths` | `list` | Files the agent edited this turn (sorted, always non-empty here) |
+| `changed_paths` | `list` | Files the agent edited this turn (sorted; non-empty unless `agent.pre_verify_on_readonly_turns` is on) |
 
 Scope a hook to the coding context by checking `coding` and make it one-shot with `attempt` (shell hooks read both from `.extra`), the same way a `pre_tool_call` hook scopes on `tool_name` — so you can register several `pre_verify` hooks, each firing only where it should.
 
-**Fires:** In `agent/conversation_loop.py`, at the point the agent would accept a final answer, immediately after the verify-on-stop check — but only when the agent edited code this turn and at least one `pre_verify` hook is registered.
+**Fires:** In `agent/conversation_loop.py`, at the point the agent would accept a final answer, immediately after the verify-on-stop check — but only when the agent edited code this turn (or `agent.pre_verify_on_readonly_turns` is on) and at least one `pre_verify` hook is registered.
 
 **Return value — keep the agent going:**
 
@@ -914,7 +914,7 @@ return {"action": "continue", "message": "Run the formatter on your changes, the
 
 The `message` is appended as a synthetic user turn and the loop runs again. The Claude-Code Stop shape (`{"decision": "block", "reason": "..."}`, where blocking the stop means *keep going*) is accepted too. A directive with no message — or any other return — lets the turn finish.
 
-**Bounded:** consecutive continue directives in one turn are capped by `agent.max_verify_nudges` (default 3), so a hook that always says continue can never trap the loop. The attempted answer is kept in history but not surfaced to the user while the agent is being nudged.
+**Bounded:** consecutive continue directives in one turn are capped by `agent.max_verify_nudges` (default 3), so a hook that always says continue can never trap the loop. The attempted answer is kept in history but not surfaced to the user while the agent is being nudged: no interim message carries it and it is hidden from session transcripts. If the bound or the iteration budget runs out, the last attempted answer is delivered as the final reply. A streamed reply is already on screen before the hook runs; to hold it back too, register a `transform_llm_output` hook with `hold_stream=True`.
 
 **Make it idempotent:** the hook re-fires after each nudge, so gate on `attempt` (`if attempt: return None`) — otherwise it just nudges until the bound is hit.
 

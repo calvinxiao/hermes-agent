@@ -31,6 +31,33 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 logger = logging.getLogger("gateway.run")
 
 
+_SCRIPT_ARG = {"terminal": "command", "execute_code": "code"}
+
+
+def _task_card_title(tool_name: str, args: Any, max_len: int = 64) -> str:
+    """Readable task-card step: a verb for curated tools, ``server · tool`` for MCP tools (their
+    JSON arguments read as noise in a shared thread), the first line of a script."""
+    from agent.display import build_tool_preview, get_tool_verb, tool_verb_connector, verb_drops_preview
+    args = args if isinstance(args, dict) else {}
+    if tool_name.startswith("mcp__") and tool_name.count("__") >= 2:
+        _, server, tool = tool_name.split("__", 2)
+        return f"{server} · {tool}"
+    script = args.get(_SCRIPT_ARG.get(tool_name, ""))
+    if isinstance(script, str) and script.strip():
+        lines = [line.strip() for line in script.strip().splitlines() if line.strip()]
+        preview = lines[0] + (" …" if len(lines) > 1 else "")
+    else:
+        preview = build_tool_preview(tool_name, args, max_len=max_len) or ""
+    if len(preview) > max_len:
+        preview = preview[: max_len - 1].rstrip() + "…"
+    verb = get_tool_verb(tool_name)
+    if not verb:
+        return f"{tool_name} - {preview}" if preview else tool_name
+    if verb_drops_preview(tool_name) or not preview:
+        return verb
+    return f"{verb}{tool_verb_connector(tool_name)}{preview}"
+
+
 def _append_progress_repeat_count(message: str, occurrences: int) -> str:
     """Put a repeat counter after a closing code fence on its own line: ```` ``` (×N) ```` is not a
     valid closing fence, so Telegram/Markdown renderers would leave the block open."""
@@ -462,7 +489,8 @@ class GatewayTurnProgressMixin:
             tool_name = str(raw.get("tool_name") or "tool")
             if event_type == "tool.started":
                 preview = self._compact(raw.get("preview"), 64)
-                self._upsert(call_id, f"{tool_name} - {preview}" if preview else tool_name)
+                title = raw.get("title") or (f"{tool_name} - {preview}" if preview else tool_name)
+                self._upsert(call_id, title)
                 return True
             # Completion-only events are rare but valid on some runtimes; keep their real ID instead
             # of guessing a same-name pending call.
@@ -482,6 +510,7 @@ class GatewayTurnProgressMixin:
                 chat_id=ctx.source.chat_id, message_id=st.fallback_msg_id, content=text, metadata=ctx._progress_metadata,
             )
             if getattr(result, "success", False):
+                st.mark_published()  # the edit replaced the whole text: every row is as sent
                 return
             # P5(b): R5-4 made a declined native CARD terminal but left this
             # editable-text fallback: a declined edit fell through to
@@ -496,12 +525,16 @@ class GatewayTurnProgressMixin:
                 st.publication_suppressed = True
                 return
         result = await self._send_progress_text(st, text)
+        if getattr(result, "success", False):
+            st.mark_published()
         if getattr(result, "success", False) and getattr(result, "message_id", None):
             st.fallback_msg_id = str(result.message_id)
 
     async def _task_card_publish(self, st) -> None:
         ctx = self._ctx
-        if not st.tasks:
+        # Rows, not tool calls: a plan can be the whole card (its todo calls are not shown), and a
+        # turn of only hidden calls has nothing to show.
+        if not st.visible_tasks():
             return
         if st.publication_suppressed:
             # Publication was suppressed earlier in the turn (egress refusal or a chat
@@ -520,10 +553,11 @@ class GatewayTurnProgressMixin:
                 return
         if not st.native_failed:
             result = await st.adapter.send_native_task_card_progress(
-                chat_id=ctx.source.chat_id, tasks=st.visible_tasks(), title=t("gateway.progress.task_card_title"),
+                chat_id=ctx.source.chat_id, tasks=st.visible_tasks(), title=st.title(),
                 reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata, fallback_text=st.fallback_text(),
             )
             if getattr(result, "success", False):
+                st.mark_published()
                 return
             # P5(b): an AUTHORIZATION decline is not a broken card lane. The
             # fallback below sends the same task text to the same chat, which
@@ -551,6 +585,18 @@ class GatewayTurnProgressMixin:
                 self._task_card_uncardable_destination(st, getattr(result, "error", "unknown error"))
                 if st.publication_suppressed:
                     return
+            elif not ctx.tool_progress_enabled:
+                # Same contract as an uncardable destination: the text fallback carries progress
+                # only for an operator who asked for text progress. Under Slack's tier default
+                # it posted a fresh rich-text bubble whenever an edit failed (rate limits under
+                # concurrent turns), flooding the thread.
+                st.publication_suppressed = True
+                logger.warning(
+                    "Slack native task-card progress failed; text fallback is off "
+                    "(display.tool_progress) for the rest of this turn: %s",
+                    getattr(result, "error", "unknown error"),
+                )
+                return
             else:
                 logger.warning(
                     "Slack native task-card progress failed; falling back "
@@ -596,7 +642,8 @@ class GatewayTurnProgressMixin:
         See #29483.
         """
         ctx = self._ctx
-        st = self._TaskCardState(adapter)
+        from gateway.task_card_plan import PlanCardState  # AfterShip fork (FORK.md #30): the todo plan
+        st = PlanCardState(adapter)
         try:
             while ctx._run_still_current():
                 try:
@@ -1062,6 +1109,7 @@ class GatewayTurnProgressMixin:
         self._ctx.progress_queue.put({
             "type": "tool.started", "tool_call_id": str(call_id or ""), "tool_name": name,
             "preview": build_tool_preview(name, args or {}, max_len=64) or "",
+            "title": _task_card_title(name, args),
         })
 
     def native_tool_complete_callback(self, call_id, tool_name, args, result):
@@ -1074,6 +1122,10 @@ class GatewayTurnProgressMixin:
         self._ctx.progress_queue.put({
             "type": "tool.completed", "tool_call_id": str(call_id or ""), "tool_name": name, "is_error": bool(is_error),
         })
+        from gateway.task_card_plan import todo_plan_event  # AfterShip fork (FORK.md #30)
+        plan_event = todo_plan_event(name, args, result, is_error=bool(is_error))
+        if plan_event is not None:
+            self._ctx.progress_queue.put(plan_event)
 
     def combined_tool_start_callback(self, call_id, tool_name, args):
         """Compose the voice ack + native task-card start consumers."""

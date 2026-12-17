@@ -3173,8 +3173,17 @@ def _run_one_job_body(
         # malformed policy installs a refusal scope: terminal execution raises instead.
         from terminal_backends.terminal_scope import (
             install_profile_terminal_scope)
+        from tui_gateway.launch_profile_policy import launch_terminal_env_for
 
-        _terminal_scope_token = install_profile_terminal_scope(_get_hermes_home())
+        # The firing home keeps the launch process's env-only TERMINAL_* policy when it IS the
+        # process home (AfterShip fork, FORK.md intent #12). A bound scope resolves only its
+        # policy, never os.environ, and a key the deployment injects outside .env/config.yaml
+        # (K8s Secret, systemd Environment=, `op run`; the gke_sandbox router token is one) has
+        # no file to rebuild from. Dropping it strips the sandbox router Authorization header and
+        # 401s every cron sandbox command. A routed profile must not inherit the launch keys.
+        _cron_home = _get_hermes_home()
+        _terminal_scope_token = install_profile_terminal_scope(  # health: allow HX016 -- upstream's own call at this spot, plus the FORK.md #12 launch overlay
+            _cron_home, env_overlay=launch_terminal_env_for(_cron_home))
         # Defer agent teardown until AFTER delivery: closing first races the live send against a
         # torn-down async client (#58720). run_job hands the agent back via this list instead.
         _deferred_agents: list = []

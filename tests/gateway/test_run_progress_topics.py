@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- AfterShip fork patch set: tests for FORK.md intents #13 and #15 sit next to the upstream task-card cases they extend
 """Tests for topic-aware gateway progress updates."""
 
 import asyncio
@@ -1168,16 +1169,42 @@ async def test_slack_native_progress_correlates_concurrent_duplicate_tools_by_id
     assert adapter.native_updates[-1]["tasks"] == [
         {
             "id": "call-a",
-            "title": "web_search - alpha",
+            "title": "Searching the web for alpha",
             "status": "complete",
         },
         {
             "id": "call-b",
-            "title": "web_search - beta",
+            "title": "Searching the web for beta",
             "status": "error",
         },
     ]
     assert adapter.sent == []
+    assert adapter.native_stops == 1
+
+
+@pytest.mark.asyncio
+async def test_slack_native_failure_stays_silent_when_text_progress_is_off(
+    monkeypatch, tmp_path
+):
+    # No display config: Slack's tier default leaves text tool_progress off, so a failed card
+    # must not degrade into text bubbles.
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        DuplicateNativeToolsAgent,
+        session_id="sess-native-fallback-off",
+        platform=Platform.SLACK,
+        chat_id="C1",
+        thread_id="thread-1",
+        adapter_cls=FailingNativeTaskCardAdapter,
+        user_id="U1",
+        scope_id="T1",
+    )
+
+    assert result["final_response"] == "done"
+    assert len(adapter.native_updates) == 1
+    assert adapter.sent == []
+    assert adapter.edits == []
     assert adapter.native_stops == 1
 
 
@@ -1190,6 +1217,7 @@ async def test_slack_native_failure_keeps_editing_one_live_text_fallback(
         tmp_path,
         DuplicateNativeToolsAgent,
         session_id="sess-native-fallback",
+        config_data={"display": {"platforms": {"slack": {"tool_progress": "all"}}}},
         platform=Platform.SLACK,
         chat_id="C1",
         thread_id="thread-1",
@@ -1201,11 +1229,11 @@ async def test_slack_native_failure_keeps_editing_one_live_text_fallback(
     assert result["final_response"] == "done"
     assert len(adapter.native_updates) == 1
     assert len(adapter.sent) == 1
-    assert adapter.sent[0]["content"].endswith("web_search - alpha - running")
+    assert adapter.sent[0]["content"].endswith("Searching the web for alpha - running")
     assert len(adapter.edits) >= 2
     assert {edit["message_id"] for edit in adapter.edits} == {"progress-1"}
-    assert adapter.edits[-1]["content"].endswith("web_search - beta - error")
-    assert "web_search - alpha - complete" in adapter.edits[-1]["content"]
+    assert adapter.edits[-1]["content"].endswith("Searching the web for beta - error")
+    assert "Searching the web for alpha - complete" in adapter.edits[-1]["content"]
     assert adapter.native_stops == 1
 
 
@@ -1366,7 +1394,7 @@ async def test_slack_explicit_all_in_unsupported_card_destination_falls_back_to_
     assert len(adapter.native_updates) == 1
     assert len(adapter.sent) == 1
     assert adapter.edits
-    assert "web_search" in adapter.edits[-1]["content"]
+    assert "Searching the web" in adapter.edits[-1]["content"]
 
 
 @pytest.mark.asyncio

@@ -72,3 +72,13 @@ def test_without_managed_scope_the_profile_value_decides(managed):
         assert _global_allow_private_urls() is False
         with _resolves_to("198.18.5.86"):
             assert is_safe_url("https://seranking.com/") is True
+
+
+def test_managed_policy_can_disable_profile_host_exceptions(managed):
+    profile = {"security": {"trusted_private_ip_hosts": ["files.example"]}}
+    with patch("hermes_cli.config.read_raw_config", return_value=profile), _resolves_to("172.24.0.53"):
+        assert is_safe_url("https://files.example/")
+        _write_managed(managed, "security:\n  trusted_private_ip_hosts: []\n")
+        assert not is_safe_url("https://files.example/")
+        _write_managed(managed, "security:\n  allow_private_urls: false\n")
+        assert not is_safe_url("https://files.example/")

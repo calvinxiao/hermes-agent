@@ -89,3 +89,30 @@ class TestStdoutPipe:
         output = handle.stdout.read()
         assert "世界" in output
         assert "🌍" in output
+
+
+class TestErrorParking:
+    """exec_fn exceptions are parked on .error, never raised into the caller."""
+
+    def test_exception_parked_and_returncode_1(self):
+        boom = RuntimeError("sdk exploded")
+
+        def exec_fn():
+            raise boom
+
+        handle = _ThreadedProcessHandle(exec_fn)
+        handle.wait(timeout=5)
+
+        assert handle.error is boom
+        assert handle.returncode == 1
+        assert handle.stdout.read() == ""
+
+    def test_error_is_none_on_success(self):
+        def exec_fn():
+            return ("ok", 0)
+
+        handle = _ThreadedProcessHandle(exec_fn)
+        handle.wait(timeout=5)
+
+        assert handle.error is None
+

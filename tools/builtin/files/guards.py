@@ -398,7 +398,7 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
     # path under a Docker mount becomes the container path), so without a prompt the writer decides.
     if by_key or _writes_host_filesystem(task_id):
         for resolved in resolved_paths:
-            if denied := get_write_denied_error(resolved):
+            if denied := get_write_denied_error(resolved, check_safe_root=_writes_host_filesystem(task_id)):
                 return denied
 
     for pattern_key, targets in by_key.items():

@@ -239,8 +239,42 @@ def launch_terminal_env() -> dict[str, str]:
 
     Production always captured at activation; a first capture here only happens when the
     multiplexer flag was set by another owner (the messaging gateway) or a harness.
+
+    A value the dotenv loader published is left out: the scope re-reads the ``.env`` itself, and the
+    overlay outranks it, so the frozen copy would pin an edited or deleted line until restart. A
+    secret source's value and the managed ``.env``'s stay, as neither is re-read there.
     """
-    return {k: v for k, v in capture_launch_env().items() if k.startswith("TERMINAL_")}
+    capture_launch_env()
+    loader = sys.modules.get("hermes_cli.env_loader")
+    managed = loader.managed_dotenv_keys() if loader is not None else frozenset()
+    with _lock:
+        snapshot = dict(_snapshot)
+        held = {name for (_home, name), rec in _source_writes.items() if snapshot.get(name) == rec[1]}
+        from_dotenv = {name for name, (_base, value, _pass) in _snapshot_dotenv_record.items()
+                       if snapshot.get(name) == value and name not in held and name not in managed}
+    return {k: v for k, v in snapshot.items() if k.startswith("TERMINAL_") and k not in from_dotenv}
+
+
+def launch_terminal_env_for(home: str | Path) -> dict[str, str] | None:
+    """The launch ``TERMINAL_*`` overlay when *home* IS this process's own home, else ``None``.
+
+    A bound terminal scope resolves ONLY its own policy, never ``os.environ`` (see
+    ``terminal_backends.terminal_scope``). A ``TERMINAL_*`` key the deployment injects outside
+    ``.env``/``config.yaml`` (a K8s Secret, systemd ``Environment=``, ``op run``) then has no
+    file to rebuild it from, so every scope bound for the process home must carry the launch
+    overlay or the key silently disappears. The gke_sandbox router token is one such key: with
+    it gone the plugin sends no ``Authorization`` header and every sandbox command gets a 401
+    from the sandbox router. A foreign profile must never inherit the launch process's keys.
+    """
+    try:
+        from hermes_constants import get_process_hermes_home
+
+        if str(Path(home).resolve()) != str(Path(get_process_hermes_home()).resolve()):
+            return None
+        return launch_terminal_env()
+    except Exception:  # a scope helper must never take the turn down
+        logger.debug("launch terminal overlay unavailable for %s", home, exc_info=True)
+        return None
 
 
 def launch_secret_scope(launch_home: str | Path, *, template_env: Optional[dict[str, str]] = None,

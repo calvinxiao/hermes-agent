@@ -1,0 +1,74 @@
+# AfterShip fork only (FORK.md intent #28). Upstream CI runs on Blacksmith runners, which this
+# organization does not have: ci.yaml's `detect` job never gets a runner, GitHub cancels it after
+# 24 hours and every downstream job, the fork patch-set tests included, is skipped. This workflow
+# is ours alone (no upstream file to conflict with on a rebase) and runs on standard runners.
+name: Fork CI
+
+on:
+  pull_request:
+    branches: ['release/**']
+  push:
+    branches: ['release/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fork-tests:
+    name: Fork patch-set tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web"]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run the fork patch-set tests
+        run: scripts/run_tests.sh --files-from scripts/ci/fork_tests.txt
+        env:
+          HERMES_TEST_FILE_TIMEOUT: 600
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+      - name: Check the checkout is clean
+        uses: ./.github/actions/check-clean-worktree
+
+  lint:
+    name: Ruff and code health
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup-pm
+        with:
+          prune-python-cache: true
+
+      - name: Install pinned ruff
+        run: python -m scripts.ci.python_packages "$(python -m scripts.code_health --print-pins)"
+
+      - name: ruff check .
+        run: ruff check .
+
+      # Ratchet against what the change lands on: the PR's base, or the commit before the push.
+      # A new release branch's first push has no "before" and nothing to compare.
+      - name: Code-health ratchet
+        if: github.event_name == 'pull_request' || (github.event.before != '' && github.event.before != '0000000000000000000000000000000000000000')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python -m scripts.code_health --base "$BASE_SHA"

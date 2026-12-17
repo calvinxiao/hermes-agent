@@ -811,7 +811,7 @@ class TestRunJobSessionPersistence:
         assert os.getenv("HERMES_CRON_AUTO_DELIVER_THREAD_ID") is None
         fake_db.close.assert_called_once()
 
-    def test_run_job_preserves_slack_origin_thread_for_same_explicit_channel(self, tmp_path, monkeypatch):
+    def test_run_job_explicit_slack_channel_does_not_inherit_origin_thread(self, tmp_path, monkeypatch):
         job = {
             "id": "slack-thread-job",
             "name": "slack-thread",
@@ -864,7 +864,7 @@ class TestRunJobSessionPersistence:
         assert seen == {
             "platform": "slack",
             "chat_id": "C0B3KEP3SD6",
-            "thread_id": "1778485067.844139",
+            "thread_id": None,
         }
         assert os.getenv("HERMES_CRON_AUTO_DELIVER_PLATFORM") is None
         assert os.getenv("HERMES_CRON_AUTO_DELIVER_CHAT_ID") is None

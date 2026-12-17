@@ -50,7 +50,7 @@ def make_adapter(kind, monkeypatch, *, error="relay outbound timed out"):
     return adapter, transport
 
 
-async def run_progress(adapter, metadata, reply_to, after_first=None):
+async def run_progress(adapter, metadata, reply_to, after_first=None, *, tool_progress_enabled=False):
     class Events(queue.Queue):
         def get_nowait(self):
             event = super().get_nowait()
@@ -64,7 +64,8 @@ async def run_progress(adapter, metadata, reply_to, after_first=None):
     ctx = SimpleNamespace(
         source=SimpleNamespace(chat_id="D1"), _progress_reply_to=reply_to,
         _progress_metadata=metadata, _cleanup_progress=False, progress_queue=events,
-        tool_progress_enabled=False,  # Slack tier default: no text lane was asked for
+        # False is Slack's tier default: no text lane was asked for.
+        tool_progress_enabled=tool_progress_enabled,
         _run_still_current=lambda: not events.empty(), agent_holder=[None],
     )
     await TurnRunner(None, ctx)._send_native_task_card_progress(adapter)
@@ -89,19 +90,23 @@ async def test_destination_preflight_survives_transport_recovery(
     original_metadata = dict(metadata)
     stop = AsyncMock(wraps=adapter.stop_native_task_card_progress)
     monkeypatch.setattr(adapter, "stop_native_task_card_progress", stop)
+    card = AsyncMock(wraps=adapter.send_native_task_card_progress)
+    monkeypatch.setattr(adapter, "send_native_task_card_progress", card)
 
     await run_progress(adapter, metadata, reply_to, lambda: setattr(adapter, "_app", object()))
 
     stop.assert_awaited_once_with("D1", reply_to=reply_to, metadata=metadata)
     assert metadata == original_metadata
+    # The failed first attempt has no text fallback under the tier default, so
+    # whether the card lane was tried at all is what tells eligibility apart.
+    assert bool(card.await_count) is eligible
     if kind == "native":
-        assert bool(io.chat_postMessage.await_count) is eligible
-        assert bool(io.chat_update.await_count) is eligible
-        io.api_call.assert_not_awaited()  # Disconnected first attempt stays on fallback.
+        io.chat_postMessage.assert_not_awaited()
+        io.chat_update.assert_not_awaited()
+        io.api_call.assert_not_awaited()  # Disconnected first attempt ends the lane.
     else:
         ops = [frame["op"] for frame in io.frames]
-        assert ops == (["task_card", "send", "edit", "edit", "task_card_stop"]
-                       if eligible else ["task_card_stop"])
+        assert ops == (["task_card", "task_card_stop"] if eligible else ["task_card_stop"])
         if eligible:
             card = io.frames[0]
             anchor = card["metadata"].get("thread_id") or card["metadata"].get("thread_ts")
@@ -119,24 +124,25 @@ async def test_destination_preflight_survives_transport_recovery(
                                "chat.appendStream", "chat.stopStream"]
             assert not adapter._native_task_card_streams
         else:
-            assert [frame["op"] for frame in io.frames] == [
-                "task_card", "send", "edit", "edit", "task_card_stop",
-            ]
+            assert [frame["op"] for frame in io.frames] == ["task_card", "task_card_stop"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error,suppressed", [
-    ("slack task_card requires a thread anchor", True),
-    ("slack task_card requires a thread anchor (Slack streams are thread replies)", True),
-    ("thread anchor lookup timed out", False),
-    ("thread target temporarily unavailable", False),
+@pytest.mark.parametrize("error", [
+    "slack task_card requires a thread anchor",
+    "slack task_card requires a thread anchor (Slack streams are thread replies)",
+    "thread anchor lookup timed out",
+    "thread target temporarily unavailable",
 ])
-async def test_only_explicit_destination_refusals_suppress_threaded_fallback(
-    monkeypatch, error, suppressed,
+@pytest.mark.parametrize("tool_progress_enabled", [False, True])
+async def test_threaded_text_fallback_follows_tool_progress_for_every_card_failure(
+    monkeypatch, error, tool_progress_enabled,
 ):
     adapter, io = make_adapter("relay", monkeypatch, error=error)
-    await run_progress(adapter, {"thread_id": "100.1"}, "100.2")
+    await run_progress(
+        adapter, {"thread_id": "100.1"}, "100.2", tool_progress_enabled=tool_progress_enabled,
+    )
     assert [frame["op"] for frame in io.frames] == (
-        ["task_card", "task_card_stop"] if suppressed
-        else ["task_card", "send", "edit", "edit", "task_card_stop"]
+        ["task_card", "send", "edit", "edit", "task_card_stop"] if tool_progress_enabled
+        else ["task_card", "task_card_stop"]
     )

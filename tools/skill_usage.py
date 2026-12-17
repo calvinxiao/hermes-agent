@@ -1,4 +1,4 @@
-"""Skill usage telemetry + provenance for the Curator: a sidecar ``~/.hermes/skills/.usage.json`` keyed by
+"""Skill usage telemetry + provenance for the Curator: a sidecar ``~/.hermes/.skill-usage.json`` keyed by
 skill name (never frontmatter — keeps telemetry out of user-authored SKILL.md and off bundled/hub skills).
 Counter bumps are best-effort (DEBUG-logged failures never break the tool call); writes are atomic under a
 cross-process lock. Curator management is an explicit ``created_by: agent`` marker written by skill_manage —
@@ -49,7 +49,10 @@ def _skills_dir() -> Path:
 
 
 def _usage_file() -> Path:
-    return _skills_dir() / ".usage.json"
+    # Outside skills/: every skill load flocks and rewrites this file, and skills/ may be a network
+    # mount shared with the sandbox, where that lock serializes every session of the process. A
+    # ``skills/.usage.json`` from an older build is not read; moving it is an upgrade step.
+    return get_hermes_home() / ".skill-usage.json"
 
 
 def _archive_dir() -> Path:
@@ -507,17 +510,28 @@ def bump_view(skill_name: str) -> None:
     _mutate(skill_name, lambda rec: _bump(rec, "view_count", "last_viewed_at"))
 
 
+def _apply_use(rec: dict[str, Any]) -> dict[str, Any]:
+    uses = _non_negative_int(rec.get("use_count"))
+    gen = _non_negative_int(rec.get("patch_generation"))
+    last_reused = min(_non_negative_int(rec.get("last_reused_patch_generation")), gen)
+    reuse_after_patch = uses > 0 and gen > last_reused
+    rec.update(use_count=uses + 1, last_used_at=_now_iso(), patch_generation=gen,
+               last_reused_patch_generation=gen if reuse_after_patch else last_reused)
+    return {"created_by": rec.get("created_by"), "use_count": uses + 1, "reused": uses > 0,
+            "reuse_after_patch": reuse_after_patch}
+
+
 def bump_use(skill_name: str, *, task_id: Optional[str] = None, session_id: Optional[str] = None) -> None:
     """Skill actively used (loaded into the prompt path / referenced from an assistant turn)."""
+    _mutate_and_emit(skill_name, "loaded", _apply_use, task_id=task_id, session_id=session_id)
+
+
+def bump_view_and_use(skill_name: str, *, task_id: Optional[str] = None,
+                      session_id: Optional[str] = None) -> None:
+    """``bump_view`` then ``bump_use`` as one locked write: skill_view does both on every load."""
     def _apply(rec: dict[str, Any]) -> dict[str, Any]:
-        uses = _non_negative_int(rec.get("use_count"))
-        gen = _non_negative_int(rec.get("patch_generation"))
-        last_reused = min(_non_negative_int(rec.get("last_reused_patch_generation")), gen)
-        reuse_after_patch = uses > 0 and gen > last_reused
-        rec.update(use_count=uses + 1, last_used_at=_now_iso(), patch_generation=gen,
-                   last_reused_patch_generation=gen if reuse_after_patch else last_reused)
-        return {"created_by": rec.get("created_by"), "use_count": uses + 1, "reused": uses > 0,
-                "reuse_after_patch": reuse_after_patch}
+        _bump(rec, "view_count", "last_viewed_at")
+        return _apply_use(rec)
     _mutate_and_emit(skill_name, "loaded", _apply, task_id=task_id, session_id=session_id)
 
 

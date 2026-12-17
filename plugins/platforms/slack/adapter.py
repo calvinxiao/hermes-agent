@@ -1,4 +1,4 @@
-# health: allow FILE_LINES -- platform-tables refactor: core's PLATFORM_HINTS/_PLATFORM_DEFAULTS rows for this platform moved onto its register() call (hint text lives in adapter_hint.py); the growth is only those kwargs
+# health: allow FILE_LINES -- platform-tables refactor: core's PLATFORM_HINTS/_PLATFORM_DEFAULTS rows for this platform moved onto its register() call (hint text lives in adapter_hint.py); the growth is only those kwargs. AfterShip fork patch set: FORK.md intents #10 (attachment mentions), #14 (bot-triggered task cards), #16 (setStatus enum), #17 (stop button)
 """Slack platform adapter: slack-bolt Socket Mode (messages, slash commands, threads)."""
 
 import asyncio
@@ -140,6 +140,161 @@ def _slack_unfurl_kwargs(extra: Optional[dict[str, Any]]) -> dict[str, bool]:
         elif isinstance(val, str) and val.strip().lower() in _BOOL_WORDS:
             kwargs[key] = val.strip().lower() in {"1", "true", "yes", "on"}
     return kwargs
+
+
+# ----- Splitting long markdown for native ``markdown`` blocks -----
+# Slack caps the cumulative ``markdown`` block text of ONE payload at 12k chars, so a longer
+# answer must go out as several messages.  Cuts land between paragraphs / before headings, never
+# inside a fenced code block or a table; a single fence or table that alone exceeds the budget is
+# cut by lines and re-fenced (code) or given its header row again (table) so each part renders.
+_MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_MD_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:\s|$)")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
+
+
+def _md_table_starts(lines: list[str], i: int) -> bool:
+    """A GFM table starts at ``lines[i]``: a ``|`` row, or a header row containing ``|``
+    followed by a delimiter row (leading / trailing pipes are optional in GFM)."""
+    line = lines[i]
+    if line.lstrip().startswith("|"):
+        return True
+    nxt = lines[i + 1] if i + 1 < len(lines) else ""
+    return "|" in line and "|" in nxt and bool(_MD_TABLE_SEP_RE.match(nxt))
+
+
+def _md_segments(content: str) -> list[tuple[str, str, list[str]]]:
+    """``(separator, kind, lines)`` units: ``code`` (a whole fence), ``table`` (consecutive
+    ``|`` rows), ``heading`` (a heading and its text up to the next blank line) or ``text``.
+    ``separator`` is the original newlines before the unit, so rejoining is lossless."""
+    lines = content.split("\n")
+    segments: list[tuple[str, str, list[str]]] = []
+    cur: list[str] = []
+    kind = "text"
+    fence = ""
+    gap = 0  # blank lines seen since the previous unit ended
+
+    def flush() -> None:
+        nonlocal cur, gap
+        if cur:
+            segments.append(("\n" * (gap + 1) if segments else "", kind, cur))
+            cur, gap = [], 0
+
+    for i, line in enumerate(lines):
+        if fence:
+            cur.append(line)
+            m = _MD_FENCE_RE.match(line)
+            if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence)
+                    and not line.strip()[len(m.group(1)):].strip()):
+                flush()
+                fence = ""
+            continue
+        fence_m = _MD_FENCE_RE.match(line)
+        if fence_m:
+            flush()
+            kind, fence, cur = "code", fence_m.group(1), [line]
+            continue
+        if not line.strip():
+            flush()
+            gap += 1
+            continue
+        # Inside a table every non-blank ``|`` line is a row (GFM ends it at a blank line).
+        is_table = ("|" in line) if (cur and kind == "table") else _md_table_starts(lines, i)
+        if cur and (_MD_HEADING_RE.match(line) or is_table != (kind == "table")):
+            flush()
+        if not cur:
+            kind = "table" if is_table else ("heading" if _MD_HEADING_RE.match(line) else "text")
+        cur.append(line)
+    flush()
+    return segments
+
+
+def _md_pack_lines(lines: list[str], budget: int) -> list[list[str]]:
+    """Greedy line groups of at most ``budget`` chars (joined by ``\\n``); an overlong line is
+    hard-split."""
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    size = 0
+    for line in lines:
+        while len(line) > budget:
+            if cur:
+                groups.append(cur)
+                cur, size = [], 0
+            groups.append([line[:budget]])
+            line = line[budget:]
+        add = len(line) + (1 if cur else 0)
+        if cur and size + add > budget:
+            groups.append(cur)
+            cur, size, add = [], 0, len(line)
+        cur.append(line)
+        size += add
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _md_split_oversized(kind: str, lines: list[str], limit: int) -> list[str]:
+    """Cut one unit longer than ``limit`` into renderable pieces of at most ``limit`` chars."""
+    head: list[str] = []
+    tail: list[str] = []
+    body = lines
+    if kind == "code":
+        opener = _MD_FENCE_RE.match(lines[0])
+        fence = opener.group(1) if opener else "```"
+        closed = len(lines) > 1 and lines[-1].strip().startswith(fence)
+        head, tail = [lines[0]], [lines[-1] if closed else fence]
+        body = lines[1:-1] if closed else lines[1:]
+    elif kind == "table":
+        n = 2 if len(lines) > 1 and _MD_TABLE_SEP_RE.match(lines[1]) else 1
+        head, body = lines[:n], lines[n:]
+    budget = limit - sum(len(x) + 1 for x in head + tail)
+    if budget < max(200, limit // 4) or not body:
+        head, tail, body, budget = [], [], lines, limit  # header too big to repeat: plain cut
+    return ["\n".join(head + group + tail) for group in _md_pack_lines(body, budget)]
+
+
+def split_markdown_for_blocks(content: str, limit: int) -> list[str]:
+    """Split ``content`` into parts of at most ``limit`` chars for one ``markdown`` block each.
+
+    Cuts only between units (blank lines, before headings, around fences and tables); a part
+    that would end with a heading starting its section moves that section to the next part when
+    the current one is already at least half full.  Returns ``[content]`` when it fits."""
+    if len(content) <= limit:
+        return [content]
+    units: list[tuple[str, str, str]] = []
+    for sep, kind, lines in _md_segments(content):
+        text = "\n".join(lines)
+        if len(text) <= limit:
+            units.append((sep, kind, text))
+            continue
+        for i, piece in enumerate(_md_split_oversized(kind, lines, limit)):
+            units.append((sep if i == 0 else "\n", kind, piece))
+
+    def joined(group: list[tuple[str, str, str]]) -> str:
+        return "".join((sep if i else "") + text for i, (sep, _, text) in enumerate(group))
+
+    parts: list[str] = []
+    cur: list[tuple[str, str, str]] = []
+    size = 0
+    for unit in units:
+        sep, _, text = unit
+        if cur and size + len(sep) + len(text) > limit:
+            cut = len(cur)
+            for j in range(len(cur) - 1, 0, -1):
+                if cur[j][1] == "heading":
+                    if len(joined(cur[:j])) >= limit // 2:
+                        cut = j
+                    break
+            parts.append(joined(cur[:cut]))
+            cur = cur[cut:]
+            size = len(joined(cur))
+            if cur and size + len(sep) + len(text) > limit:
+                parts.append(joined(cur))
+                cur, size = [], 0
+        size += (len(sep) if cur else 0) + len(text)
+        cur.append(unit)
+    if cur:
+        parts.append(joined(cur))
+    return [p for p in parts if p.strip()] or [content[:limit]]
 
 
 async def _read_error_text_limited(
@@ -303,13 +458,19 @@ def _sdk_supports_agent_sessions() -> bool:
     return _AGENT_SESSIONS_SUPPORTED
 
 
-def _session_status_method(client: Any):
-    """Return the status setter: Agent Sessions API when available, else legacy."""
+def _session_status_call(client: Any, status: str):
+    """Return ``(setter, wire_status)``: Agent Sessions API when available, else legacy.
+
+    ``agents.sessions.setStatus`` takes only a lifecycle enum. The legacy free text maps to
+    ``processing`` and the legacy empty-string clear to ``active``; Slack rejects anything else
+    with invalid_arguments, and ``processing`` does not clear when the app replies, so a missed
+    ``active`` leaves the spinner up until Slack's one-hour timeout.
+    """
     if _sdk_supports_agent_sessions():
         method = getattr(client, "agents_sessions_setStatus", None)
         if method is not None:
-            return method
-    return client.assistant_threads_setStatus
+            return method, ("processing" if status else "active")
+    return client.assistant_threads_setStatus, status
 
 
 def _session_title_method(client: Any):
@@ -400,6 +561,51 @@ def _collect_slack_block_mentions(blocks: list) -> list:
     return mentions
 
 
+# Permissive ID class on purpose: the gates substring-compare against whatever
+# auth.test returned, so a narrower class would silently drop the mention this
+# regex exists to recover (matches _slack_message_addressed_to_other_user).
+_SLACK_USER_MENTION_TOKEN_RE = re.compile(r"<@([^>|\s]+)(?:\|[^>]*)?>")
+
+
+def _collect_slack_attachment_mentions(attachments: list) -> list:
+    """Return ``<@UID>`` mention tokens authored in legacy ``attachments``.
+
+    Webhook apps (Grafana, Alertmanager, CI bots) post with an empty top-level
+    ``text`` and the real content — including ``<@UID>`` mentions — inside
+    ``attachments`` mrkdwn fields, so a mention there never reaches the flat
+    ``text`` the gates read and the message is silently dropped under
+    ``allow_bots: mentions`` / strict-mention gating.
+
+    Message unfurls (``is_msg_unfurl``) are skipped so a forwarded message's
+    mention cannot wake the bot, matching the quoted-content contract of
+    :func:`_collect_slack_block_mentions`.  ``<@UID|display>`` forms are
+    normalized to bare ``<@UID>`` tokens so gate substring checks match.
+    """
+    mentions: list = []
+    try:
+        for att in attachments or []:
+            if not isinstance(att, dict) or att.get("is_msg_unfurl"):
+                continue
+            chunks: list = [
+                str(att[key]) for key in ("pretext", "title", "text", "fallback") if att.get(key)
+            ]
+            for field in att.get("fields", []) or []:
+                if not isinstance(field, dict):
+                    continue
+                chunks += [str(field[k]) for k in ("title", "value") if field.get(k)]
+            for chunk in chunks:
+                mentions += [
+                    f"<@{uid}>" for uid in _SLACK_USER_MENTION_TOKEN_RE.findall(chunk)
+                ]
+            nested = att.get("blocks")
+            if nested:
+                mentions += _collect_slack_block_mentions(nested)
+    except Exception:  # pragma: no cover - defensive, never break gating
+        logger.debug("[Slack] attachment mention scan failed", exc_info=True)
+        return []
+    return mentions
+
+
 def _slack_mention_detection_text(event: dict) -> str:
     """Text for @mention detection: flat ``text`` plus non-quoted Block-Kit-only mentions.
 
@@ -408,9 +614,17 @@ def _slack_mention_detection_text(event: dict) -> str:
     stay ignored.
     """
     flat = event.get("text", "") or ""
+    mentions: list = []
     blocks = event.get("blocks")
-    extra = [m for m in _collect_slack_block_mentions(blocks) if m not in flat] if blocks else []
-    return (flat.strip() + "\n" + " ".join(extra)).strip() if extra else flat
+    if blocks:
+        mentions += _collect_slack_block_mentions(blocks)
+    attachments = event.get("attachments")
+    if attachments:
+        mentions += _collect_slack_attachment_mentions(attachments)
+    extra = list(dict.fromkeys(m for m in mentions if m not in flat))
+    if not extra:
+        return flat
+    return (flat.strip() + "\n" + " ".join(extra)).strip()
 
 
 def _rewrite_known_bang_command(text: str) -> str:
@@ -1019,6 +1233,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     _CHANNEL_TEAM_MAX = 10000
     _APPROVAL_RESOLVED_MAX = _CLARIFY_RESOLVED_MAX = _ACTIVE_STATUS_THREADS_MAX = 1000
     _CLARIFY_MESSAGE_MAX = 1000
+    # Slack ends a processing agent session after an hour; resend well before that.
+    _SESSION_PROCESSING_REFRESH_SECONDS = 600
     # Tighter cap than the approval/clarify dicts: each entry holds the
     # full provider list, and a picker is only live for minutes.
     _MODEL_PICKER_STATE_MAX = 100
@@ -1104,6 +1320,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Active Assistant statuses by (team_id, channel_id, thread_ts) so cleanup
         # can't clear an overlapping Slack Connect workspace; evicted oldest-thread-first.
         self._active_status_threads: dict[tuple[str, str, str], dict[str, Any]] = {}
+        # setStatus error codes already logged at WARNING; repeats drop to DEBUG.
+        self._status_errors_warned: set = set()
         # Native progress streams; each owns a lock so concurrent start/append/stop
         # can't create duplicates or append after finalization.
         self._native_task_card_streams: dict[tuple[str, str, str], _NativeTaskCardStream] = {}
@@ -1582,7 +1800,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             ("file_change", _noop), ("reaction_added", _reaction(False)),
             ("reaction_removed", _reaction(True)),
             ("assistant_thread_started", self._handle_assistant_thread_lifecycle_event),
-            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event)):
+            ("assistant_thread_context_changed", self._handle_assistant_thread_lifecycle_event),
+            ("agent_session_stopped", self._handle_agent_session_stopped)):
             self._app.event(event_type)(_listener_for(handler))
         # Catch-all ack: unacked envelopes count as failures and past 95%/60-min Slack disables
         # Event Subscriptions (ALL inbound). Registered AFTER all named handlers (first match wins).
@@ -1857,6 +2076,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # shutdown safety net for cancellation/reconnect races.
         for key, stream in list(self._native_task_card_streams.items()):
             await self._stop_native_task_card_stream(key, stream)
+        # A session left in processing keeps its spinner for an hour after a restart.
+        for (_team, channel_id, _thread), entry in list(self._active_status_threads.items()):
+            await self._set_thread_status(
+                channel_id, entry.get("team_id", ""), entry.get("thread_ts", ""), "", "clear on disconnect failed")
+        self._active_status_threads.clear()
         await self._stop_socket_mode_handler()
         await self._close_workspace_clients()
         self._app = self._app_token = self._proxy_url = self._bot_user_id = None
@@ -2040,7 +2264,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             try:
                 client = self._get_client(chat_id, team_id=stream.team_id)
                 if not stream.stream_ts:
-                    await self._start_native_task_card_stream(client, stream, metadata)
+                    await self._start_native_task_card_stream(
+                        client, stream, metadata, self._task_card_fallback_recipient(stream.team_id))
                 chunks: list[dict[str, Any]] = [{"type": "plan_update", "title": str(title)[:256]}]
                 chunks.extend(self._task_update_chunk(task) for task in tasks)
                 # chunks-only: Slack rejects markdown_text alongside chunks
@@ -2063,7 +2288,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                         "[Slack] Native task-card stream %s expired (message_not_in_streaming_state); "
                         "reopening a fresh card in thread %s", stream.stream_ts, stream.thread_ts)
                     stream.stream_ts = ""
-                    await self._start_native_task_card_stream(client, stream, metadata)
+                    await self._start_native_task_card_stream(
+                        client, stream, metadata, self._task_card_fallback_recipient(stream.team_id))
                     await client.api_call(
                         "chat.appendStream", json={"channel": chat_id, "ts": stream.stream_ts, "chunks": chunks})
                 return SendResult(success=True, message_id=stream.stream_ts)
@@ -2071,11 +2297,19 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 logger.error("[Slack] Native task-card progress error: %s", exc, exc_info=True)
                 return SendResult(success=False, error=str(exc), retryable=True)
 
+    def _task_card_fallback_recipient(self, team_id: str) -> str:
+        """This app's own bot user in ``team_id``: the card recipient when no human started the turn."""
+        return self._team_bot_user_ids.get(team_id) or self._bot_user_id or ""
+
     @staticmethod
     async def _start_native_task_card_stream(
-        client, stream: _NativeTaskCardStream, metadata: Optional[dict[str, Any]]
+        client, stream: _NativeTaskCardStream, metadata: Optional[dict[str, Any]],
+        fallback_recipient_user_id: str = "",
     ) -> None:
-        """chat.startStream a plan-mode card in ``stream``'s thread; sets ``stream.stream_ts``."""
+        """chat.startStream a plan-mode card in ``stream``'s thread; sets ``stream.stream_ts``.
+
+        Slack requires a recipient in channels. A bot or workflow trigger has no human user id, so
+        the app's own bot user stands in (Slack accepts it; live-probed 2026-10-13)."""
         start_payload: dict[str, Any] = {
             "channel": stream.channel, "thread_ts": stream.thread_ts,
             "task_display_mode": "plan"}
@@ -2087,6 +2321,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             value = _first_truthy(md, sources)
             if value:
                 start_payload[key] = value
+        if "recipient_user_id" not in start_payload and fallback_recipient_user_id:
+            start_payload["recipient_user_id"] = fallback_recipient_user_id
+            start_payload.setdefault("recipient_team_id", stream.team_id)
         result = await client.api_call("chat.startStream", json=start_payload)
         if hasattr(result, "get"):
             stream.stream_ts = str(result.get("ts") or result.get("message_ts") or "")
@@ -2097,7 +2334,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     def _task_update_chunk(task: dict[str, str]) -> dict[str, Any]:
         """One ``task_update`` stream chunk; unknown statuses coerce to ``in_progress``."""
         status = str(task.get("status") or "in_progress")
-        status = status if status in {"in_progress", "complete", "error"} else "in_progress"
+        status = status if status in {"pending", "in_progress", "complete", "error"} else "in_progress"
         task_id = str(task.get("id") or task.get("task_id") or "task")
         return {
             "type": "task_update", "id": task_id, "title": str(task.get("title") or task_id)[:256],
@@ -2226,16 +2463,37 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         """``chat.postMessage`` each ``MAX_MESSAGE_LENGTH`` chunk; returns the last response.
         Block Kit only for single-chunk messages (a >39k response is pathological for the 50-block /
         3000-char limits); ``text`` stays the notification/accessibility fallback. With
-        ``reply_broadcast`` only the first chunk is also posted to the main channel."""
-        chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+        ``reply_broadcast`` only the first chunk is also posted to the main channel.
+
+        With ``markdown_blocks``, content over the 12k ``markdown`` block cap is split at
+        paragraph / heading boundaries (never inside a code fence or table) into several
+        messages, each carrying its own ``markdown`` block; feedback buttons ride the last."""
+        md_parts = self._markdown_block_parts(content)
+        if md_parts:
+            chunks, per_chunk_blocks = [], []
+            for i, part in enumerate(md_parts):
+                part_chunks = self._format_chunks(part)
+                if len(part_chunks) > 1:
+                    # Fallback text still too long for one message: send all of it as plain
+                    # text rather than a block whose ``text`` would drop the tail.
+                    chunks.extend(part_chunks)
+                    per_chunk_blocks.extend([None] * len(part_chunks))
+                    continue
+                chunks.append(part_chunks[0])
+                per_chunk_blocks.append(
+                    self._maybe_blocks(part) if i == len(md_parts) - 1
+                    else sanitize_blocks(self._markdown_block_payload(part)))
+        else:
+            chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
+            per_chunk_blocks = [self._maybe_blocks(content) if len(chunks) == 1 else None]
         broadcast = self.config.extra.get("reply_broadcast", False)
-        blocks = self._maybe_blocks(content) if len(chunks) == 1 else None
         last_result = None
         for i, chunk in enumerate(chunks):
             kwargs = {
                 "channel": chat_id, "text": chunk,
                 "mrkdwn": True, **_slack_unfurl_kwargs(self.config.extra)}
-            if blocks and i == 0:
+            blocks = per_chunk_blocks[i] if i < len(per_chunk_blocks) else None
+            if blocks:
                 kwargs["blocks"] = blocks
             if thread_ts:
                 kwargs["thread_ts"] = thread_ts
@@ -2705,13 +2963,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # inside the tracked status entry so it shares the existing bounds/eviction and is dropped by
             # stop_typing with the rest of the status state.
             _prev_entry = self._active_status_threads.get(status_key)
+            _processing_sent_at = None
             if isinstance(_prev_entry, dict):
                 _status_started = _prev_entry.get("started")
+                _processing_sent_at = _prev_entry.get("processing_sent_at")
             if not isinstance(_status_started, (int, float)):
                 _status_started = time.monotonic()
             self._active_status_threads[status_key] = {
                 "thread_ts": str(thread_ts), "team_id": str(team_id) if team_id else "",
-                "started": _status_started}
+                "started": _status_started, "processing_sent_at": _processing_sent_at}
             # Evict oldest-thread-first (key[2] is the thread ts) so the newest survives.
             self._evict_oldest_by_ts(
                 self._active_status_threads, self._ACTIVE_STATUS_THREADS_MAX, lambda k: k[2])
@@ -2719,16 +2979,33 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         _status = getattr(self, "_status_text", {}).get(str(chat_id)) or getattr(
             self.config, "typing_status_text", None)
         _status = _status or self._default_status_text(_status_started)
-        await self._set_thread_status(chat_id, team_id, thread_ts, _status, "failed")
+        # The Agent Sessions enum has no text to refresh, so _keep_typing's 2s ticks only resend
+        # processing when Slack's one-hour session timeout gets close.
+        sessions_api = _sdk_supports_agent_sessions()
+        entry = self._active_status_threads.get(status_key) if status_key else None
+        sent_at = entry.get("processing_sent_at") if entry else None
+        if (sessions_api and isinstance(sent_at, (int, float))
+                and time.monotonic() - sent_at < self._SESSION_PROCESSING_REFRESH_SECONDS):
+            return
+        if await self._set_thread_status(chat_id, team_id, thread_ts, _status, "failed") and sessions_api and entry:
+            entry["processing_sent_at"] = time.monotonic()
 
     async def _set_thread_status(
-        self, chat_id: str, team_id: str, thread_ts: str, status: str, fail_label: str) -> None:
-        """``assistant.threads.setStatus`` (empty ``status`` clears); failures are debug-logged."""
+        self, chat_id: str, team_id: str, thread_ts: str, status: str, fail_label: str) -> bool:
+        """Set (non-empty ``status``) or clear the thread status; True when Slack accepted it.
+
+        The first failure per error code logs at WARNING: a silently rejected status is how the
+        spinner stayed stuck after slack-sdk 3.44 moved this call to the enum-only API."""
         try:
-            _set_status = _session_status_method(self._get_client(chat_id, team_id=team_id))
-            await _set_status(channel_id=chat_id, thread_ts=thread_ts, status=status)
+            set_status, wire_status = _session_status_call(self._get_client(chat_id, team_id=team_id), status)
+            await set_status(channel_id=chat_id, thread_ts=thread_ts, status=wire_status)
+            return True
         except Exception as e:
-            logger.debug("[Slack] assistant.threads.setStatus %s: %s", fail_label, e)
+            code = _slack_response_payload(getattr(e, "response", None)).get("error") or type(e).__name__
+            level = logging.DEBUG if code in self._status_errors_warned else logging.WARNING
+            self._status_errors_warned.add(code)
+            logger.log(level, "[Slack] setStatus %s: %s", fail_label, e)
+            return False
 
     @staticmethod
     def _default_status_text(started: Optional[float]) -> str:
@@ -3011,7 +3288,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     def _is_block_payload_rejection(error: BaseException) -> bool:
         """Errors recoverable by retrying without ``blocks`` (an enhancement over ``text``, so a
         rejected/oversized payload must not drop the whole response)."""
-        recoverable_codes = {"invalid_blocks", "msg_too_long", "too_many_blocks"}
+        recoverable_codes = {
+            "invalid_blocks", "msg_too_long", "too_many_blocks", "msg_blocks_too_long"}
         response_get = getattr(getattr(error, "response", None), "get", None)
         if callable(response_get):
             try:
@@ -3034,6 +3312,29 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         """Return a ``markdown`` block payload, or ``None`` when empty or over Slack's 12k cap."""
         ok = content and content.strip() and len(content) <= self._MARKDOWN_BLOCK_MAX
         return [{"type": "markdown", "text": content}] if ok else None
+
+    def _markdown_block_parts(self, content: str) -> Optional[list[str]]:
+        """Parts of ``content`` for one ``markdown`` block each, or ``None`` when
+        ``markdown_blocks`` is off or ``content`` fits one block (the single-message path)."""
+        if (not self._extra_flag("markdown_blocks") or not content or not content.strip()
+                or len(content) <= self._MARKDOWN_BLOCK_MAX):
+            return None
+        return self._fit_formatted_parts(content, self._MARKDOWN_BLOCK_MAX)
+
+    def _fit_formatted_parts(self, content: str, limit: int) -> list[str]:
+        """``split_markdown_for_blocks`` parts whose mrkdwn ``text`` fallback also fits one
+        message: escaping can inflate a part (``&`` -> ``&amp;``), so such a part is re-split
+        with a proportionally smaller limit.  A part that cannot shrink further is returned
+        as is; ``_post_chunks`` then sends its full text without a block."""
+        parts: list[str] = []
+        for part in split_markdown_for_blocks(content, limit):
+            size = len(self.format_message(part))
+            if size <= self.MAX_MESSAGE_LENGTH or len(part) <= 1000:
+                parts.append(part)
+                continue
+            smaller = max(1000, int(len(part) * self.MAX_MESSAGE_LENGTH / size * 0.9))
+            parts.extend(self._fit_formatted_parts(part, min(smaller, len(part) - 1)))
+        return parts
 
     def _feedback_block(self) -> dict[str, Any]:
         """Return the Slack AI feedback-buttons block."""
@@ -3910,6 +4211,25 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         cache[key] = user_team
         self._trim_oldest_dict_entries(cache, self._USER_NAME_CACHE_MAX)
         return user_team
+
+    async def _handle_agent_session_stopped(self, event: dict, payload: Optional[dict] = None) -> None:
+        """Slack's native stop button. Slack shows "Stopping..." and leaves the session processing
+        until the app acts, so drive the clicked thread through the same path as a typed /stop:
+        the interrupt, user authorization and status clear are the existing ones.
+        ``_hermes_force_process`` skips only the mention requirement, as for reactions."""
+        channel_id, thread_ts, user_id = event.get("channel"), event.get("thread_ts"), event.get("user")
+        logger.info(
+            "[Slack] agent_session_stopped by %s in %s thread %s", user_id, channel_id, thread_ts)
+        if not (channel_id and thread_ts and user_id):
+            return
+        synthetic: dict = {
+            "type": "message", "user": user_id, "text": "/stop", "channel": channel_id,
+            "ts": event.get("event_ts") or f"session-stop-{thread_ts}-{user_id}",
+            "thread_ts": thread_ts, "_hermes_force_process": True}
+        team_id = str((payload or {}).get("team_id") or "")
+        if team_id:
+            synthetic["team"] = team_id
+        await self._handle_slack_message(synthetic, payload)
 
     def _synthetic_reaction_event(
         self, event: dict, action: str, thread_ts: str, team_id: str) -> dict:

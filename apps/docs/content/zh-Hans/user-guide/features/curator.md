@@ -172,7 +172,7 @@ hermes curator pin <skill>
 hermes curator unpin <skill>
 ```
 
-该标志以 `"pinned": true` 的形式存储在 `~/.hermes/skills/.usage.json` 中技能对应的条目上，因此跨会话持久有效。
+该标志以 `"pinned": true` 的形式存储在 `~/.hermes/.skill-usage.json` 中技能对应的条目上，因此跨会话持久有效。
 
 只有 **agent 创建**的技能才能被固定——捆绑和 hub 安装的技能本就不受 curator 变更，若你尝试固定它们，`hermes curator pin` 会拒绝并给出说明。
 
@@ -180,7 +180,7 @@ hermes curator unpin <skill>
 
 ## 使用遥测
 
-Curator 在 `~/.hermes/skills/.usage.json` 维护一个附属文件，每个技能对应一条记录：
+Curator 在 `~/.hermes/.skill-usage.json` 维护一个附属文件，每个技能对应一条记录：
 
 ```json
 {

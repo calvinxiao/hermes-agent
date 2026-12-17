@@ -38,6 +38,8 @@ from tools.skills_tool_dedup import dedup_skill_view, reset_skill_view_dedup
 from tools.gateway_skills import list_gateway_skills, resolve_gateway_skill_view
 from tools.skill_provenance import is_background_review
 from hermes_cli.profile_env import load_env_file
+from tools.skill_usage import bump_view_and_use
+from tools.skills_tool_index import invalidate, lookup
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,7 @@ def clear_skills_cache() -> None:
     with _PARSE_MEMO_LOCK:  # a parse already in flight must not republish after this purge
         _PARSE_MEMO_GEN += 1
         _PARSE_MEMO.clear()
+    invalidate()
 
 
 def _walk_dir_tree_signature(
@@ -622,7 +625,6 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
     recursive by dir / frontmatter name, legacy flat <name>.md), deduped by resolved path.
     Every copy is returned so the caller resolves them via ``agent.skill_utils.pick_skill_candidate``
     (cross-tier precedence; a same-tier tie of different skills is refused, never guessed)."""
-    from agent.skill_utils import iter_skill_index_files
     candidates: list[tuple[Optional[Path], Path]] = []
     seen_md: set = set()
 
@@ -642,21 +644,32 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
               and not _is_package_owned_markdown(flat, search_root)):
             _record(None, flat)
 
-    for search_dir in all_dirs:
-        for direct in filter(None, (name, local_category_name)):  # "p:x" with no plugin p → "p/x"
-            _record_direct(search_dir / direct, search_dir)
-        # Recursive by directory name plus frontmatter `name:` — skills_list()
-        # exposes the frontmatter name, so skill_view(name) must accept it too.
-        for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-            if (found_skill_md.parent.name == name
-                    or _declared_skill_name(found_skill_md) == name):
+    def _read_name(p: Path) -> object:
+        return _declared_skill_name(p)
+
+    def _scan(rebuild_on_miss: bool) -> None:
+        for search_dir in all_dirs:
+            for direct in filter(None, (name, local_category_name)):  # "p:x" with no plugin p → "p/x"
+                _record_direct(search_dir / direct, search_dir)
+            # By directory name plus frontmatter `name:` (skills_list() exposes the frontmatter name, so
+            # skill_view(name) must accept it too), and legacy flat <name>.md anywhere under the dir that
+            # no directory skill owns. A qualified "cat/name" matches a flat file ending in that path.
+            stem = name.rsplit("/", 1)[-1]
+            skill_mds, flat_mds = lookup(search_dir, stem, _read_name, rebuild_on_miss=rebuild_on_miss)
+            if stem != name:
+                skill_mds, _ = lookup(search_dir, name, _read_name, rebuild_on_miss=rebuild_on_miss)
+                flat_mds = [p for p in flat_mds if p.as_posix().endswith(f"/{name}.md")]
+            for found_skill_md in skill_mds:
                 _record(found_skill_md.parent, found_skill_md)
-        # Legacy flat <name>.md anywhere under the dir. Markdown owned by an ancestor
-        # directory skill loads through file_path and must not shadow a real skill.
-        for found_md in search_dir.rglob(f"{name}.md"):
-            if (found_md.name != "SKILL.md" and not _is_skill_support_path(found_md)
-                    and not _is_package_owned_markdown(found_md, search_dir)):
+            for found_md in flat_mds:
                 _record(None, found_md)
+
+    # A skill lives in one root, so every other root misses on every call. Re-walking a root only
+    # because it lacks the name made each lookup walk all but one root (external_dirs on NFS:
+    # seconds per call). Walk again only when no root has the name at all.
+    _scan(rebuild_on_miss=False)
+    if not candidates:
+        _scan(rebuild_on_miss=True)
     return candidates
 
 
@@ -996,11 +1009,9 @@ def _skill_view_with_bump(args, **kw):
             if (stub := dedup_skill_view(dedup_task_id, name, args.get("file_path"), parsed, result)) is not None:
                 return stub
             if resolved := parsed.get("name") or name:  # qualified forms return the canonical name
-                from tools.skill_usage import bump_use, bump_view
-                bump_view(str(resolved))
                 # Viewing is actively loading the skill to act on it — that counts as use
                 # (the curator's stale timer keys off last_used_at).
-                bump_use(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
+                bump_view_and_use(str(resolved), task_id=kw.get("task_id"), session_id=kw.get("session_id"))
     return result
 
 

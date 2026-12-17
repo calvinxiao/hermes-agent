@@ -950,6 +950,24 @@ configured, set `browser.auto_local_for_private_urls: false`; that matters most 
 hosted installs (Docker, a VPS), where the sidecar sees the host's own loopback
 services and its LAN.
 
+#### Trusted private HTTPS hosts
+
+Use `security.trusted_private_ip_hosts` to let a profile reach specific internal services
+while keeping `allow_private_urls` off. The default list is empty. Built-in exceptions remain unchanged.
+
+```yaml
+security:
+  trusted_private_ip_hosts:
+    - files.corp.example
+```
+
+This applies to all tools using the shared URL guard, including CDP browser navigation and
+guarded HTTP clients. Only list DNS names you control. An entry covers every HTTPS port and path
+on that exact host. Subdomains, wildcards, IP literals and HTTP do not qualify. The exception
+covers IPv4 private networks (RFC 1918) and IPv6 unique local addresses (`fc00::/7`).
+Loopback, link-local and cloud metadata addresses stay blocked. A managed
+`allow_private_urls: false` disables these additional exceptions.
+
 #### Local proxy fake-ip ranges
 
 A TUN proxy in fake-ip mode (Mihomo/Clash `fake-ip`, Surge enhanced mode) answers DNS with an

@@ -83,8 +83,9 @@ class TestOriginThreadStaleGuard:
         target = _resolve_single_delivery_target(job, "slack:D0BJTDCSR7C")
         assert target["thread_id"] is None
 
-    def test_explicit_target_reattach_kept_for_non_home_chat(self, monkeypatch):
-        """Origin-affinity re-attach is preserved for genuine non-home threads."""
+    def test_explicit_target_not_reattached_for_non_home_chat(self, monkeypatch):
+        """AFTERSHIP LOCAL (FORK.md #36): explicit slack:<chat> is never re-threaded to the
+        origin thread, home chat or not."""
         _slack_home(monkeypatch, chat_id="D_OTHER_HOME")
         monkeypatch.setattr(
             "gateway.outbound.send.prepare_send_message_platforms", lambda: None)
@@ -94,7 +95,7 @@ class TestOriginThreadStaleGuard:
         job = {"origin": {"platform": "slack", "chat_id": "C0AGENERAL",
                           "thread_id": "1755040000.000100"}}
         target = _resolve_single_delivery_target(job, "slack:C0AGENERAL")
-        assert target["thread_id"] == "1755040000.000100"
+        assert target["thread_id"] is None
 
 
 def _gateway_config(connected_values):

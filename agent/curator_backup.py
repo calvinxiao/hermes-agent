@@ -1,7 +1,7 @@
 """Curator snapshot + rollback. Before any mutating curator pass, ``~/.hermes/skills/`` is tar.gz'd under
 ``~/.hermes/skills/.curator_backups/<utc-iso>/`` with a ``manifest.json``. Rollback first snapshots the CURRENT tree (so it is
 itself undoable), then extracts the chosen snapshot into place. Excluded: ``.curator_backups/``, ``.hub/`` (hub-managed), ``.git/``.
-Included: skill dirs, ``.usage.json``, ``.archive/``, ``.curator_state`` (so rollback also restores last-run-at and the curator
+Included: skill dirs, ``.archive/``, ``.curator_state`` (so rollback also restores last-run-at and the curator
 doesn't re-fire), ``.bundled_manifest``, ``.curator_suppressed``. Each snapshot also copies ``~/.hermes/cron/jobs.json`` as
 ``cron-jobs.json``: the consolidation pass rewrites cron ``skills``/``skill`` references in place, so rollback restores those two
 fields (only) — the rest is live state."""
@@ -39,18 +39,34 @@ DEFAULT_KEEP = 2
 # promises never to delete: rolling either back to an older copy LOSES entries/skills, and both grow without bound (a 650MB
 # ledger made every snapshot 820MB — and every archive step gunzips the newest snapshot in full, so a pass that pruned 57
 # skills held the CLI prompt for 6 minutes).
-_EXCLUDE_TOP_LEVEL = {".curator_backups", ".hub", ".locks", ".git", ".archive", ".curator_ledger.jsonl"}
+# Usage telemetry now lives in ``~/.hermes/.skill-usage.json``; these are what older builds (and the symlink workaround that
+# kept the lock off a network-mounted skills dir) left behind in skills/. Live counters, never rolled back.
+_EXCLUDE_TOP_LEVEL = {".curator_backups", ".hub", ".locks", ".git", ".archive", ".curator_ledger.jsonl",
+                      ".usage.json", ".usage.json.lock", ".usage.json.migrated"}
+
+
+def _link_escapes_tree(ti: tarfile.TarInfo) -> bool:
+    """A link the ``data`` extraction filter rejects (absolute, or resolving outside the tree): archiving one would make
+    every rollback to this snapshot fail."""
+    if not (ti.issym() or ti.islnk()):
+        return False
+    if os.path.isabs(ti.linkname):
+        return True
+    base = os.path.dirname(ti.name) if ti.issym() else ""
+    target = os.path.normpath(os.path.join(base, ti.linkname))
+    return target == ".." or target.startswith(".." + os.sep)
 
 
 def _excluded_member(ti: tarfile.TarInfo) -> bool:
     """Skip excluded names anywhere in the path, plus regeneratable DIRECTORIES (venv, node_modules,
-    caches — a 1.3 GB torch venv inside one skill made every snapshot 349 MB, #107539). Directory
-    parts only: a plain file that happens to be called ``venv`` is skill content."""
+    caches — a 1.3 GB torch venv inside one skill made every snapshot 349 MB, #107539), plus links
+    that point out of the tree. Directory parts only: a plain file called ``venv`` is skill content."""
     from tools.skill_ledger import TRANSIENT_DIRS
 
     parts = Path(ti.name).parts
     dir_parts = parts if ti.isdir() else parts[:-1]
-    return any(p in _EXCLUDE_TOP_LEVEL for p in parts) or any(p in TRANSIENT_DIRS for p in dir_parts)
+    return (any(p in _EXCLUDE_TOP_LEVEL for p in parts) or any(p in TRANSIENT_DIRS for p in dir_parts)
+            or _link_escapes_tree(ti))
 
 # Snapshot id: UTC ISO with colons replaced by dashes (Windows-safe filename); optional ``-NN`` suffix for same-second snapshots.
 _ID_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z(-\d{2})?$")
@@ -481,18 +497,21 @@ def rollback(backup_id: Optional[str] = None) -> tuple[bool, str, Optional[Path]
         with tarfile.open(archive, "r:gz") as tf:
             # Reject absolute paths (POSIX or Windows: drive, UNC, root) and ".." defensively; interpreters with tar
             # filters also get filter='data'.
-            for member in tf.getmembers():
+            members = tf.getmembers()
+            for member in members:
                 if member.name.startswith("/") or PureWindowsPath(member.name).anchor or ".." in Path(member.name).parts:
                     raise tarfile.TarError(f"refusing to extract unsafe path: {member.name!r}")
+            # Older snapshots can hold usage files or out-of-tree links that are excluded now.
+            members = [m for m in members if not _excluded_member(m)]
             try:
-                tf.extractall(str(skills), filter="data")  # type: ignore[call-arg]
+                tf.extractall(str(skills), members=members, filter="data")  # type: ignore[call-arg]
             except TypeError:
                 # Python 3.11.0-3.11.3 has no filter kwarg; unfiltered extraction would follow a link member out of skills/, so
                 # only regular files and directories are allowed here (stricter than 'data', which permits in-tree links).
                 for member in tf.getmembers():
                     if not (member.isfile() or member.isdir()):
                         raise tarfile.TarError(f"refusing to extract non-file member: {member.name!r}")
-                tf.extractall(str(skills))  # noqa: S202 -- members validated above: regular files and dirs only, no absolute (POSIX or Windows) or .. paths
+                tf.extractall(str(skills), members=members)  # noqa: S202 -- members validated above: regular files and dirs only, no absolute (POSIX or Windows) or .. paths
     except (OSError, tarfile.TarError) as e:
         # A partial extract can leave entries the original tree never had; drop those first or the "restored" tree is skills + a slice of snapshot.
         keep = _EXCLUDE_TOP_LEVEL | {orig.name for orig, _ in moved}

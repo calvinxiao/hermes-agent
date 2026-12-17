@@ -1487,6 +1487,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _current_max_iterations, _normalize_empty_agent_response, _reload_runtime_env_preserving_config_authority,
             _sanitize_gateway_final_response,
         )
+        from agent.turn_phases import mark_turn_phase
+        mark_turn_phase("executor_start")
         ctx = self._ctx
         runner = self._runner
         # Platform.LOCAL ("local") maps to the "cli" hint key the agent understands.
@@ -1585,6 +1587,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # The tier stays turn-local (turn_route): one runner serves concurrent turns of every profile.
         runner._reasoning_config = reasoning_config
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
+        mark_turn_phase("runtime_resolved")
         turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
         _build_started = time.monotonic()
         agent, reused_cached_agent = self._resolve_turn_agent(
@@ -1592,6 +1595,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         )
         turn_trace_span("agent_build", _build_started, agent="cached" if reused_cached_agent else "built")
         turn_trace_mark("agent_ready")
+        mark_turn_phase("agent_ready")
         agent._pre_agent_fallback = bool(pending_fallback_notice)
         agent._pre_agent_primary_route = primary_route
         # The displaced agent already announced this very fallback in-run: say it once.
@@ -1620,6 +1624,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             agent_history, observed_group_context, history_media_paths = self._load_turn_history(agent, reused_cached_agent)
             turn_trace_span("history", _history_started, history_rows=len(agent_history or ()))
             persist_msg, persist_ts = self._prepare_turn_message(agent_history)
+            mark_turn_phase("history_loaded")
             compressions = getattr(getattr(agent, "context_compressor", None), "compression_count", None)
             from gateway.session_cli_turn import run_classic_cli_turn
             from gateway.session_secret_prompt import secret_prompt_scope

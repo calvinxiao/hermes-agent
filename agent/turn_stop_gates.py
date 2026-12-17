@@ -4,7 +4,7 @@ When the model stops with a text answer, five gates may instead append the answe
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), a finite turn's still-owed background
 completions (a durable row, ``agent.turn_finite_completions``), verify-on-stop (#65919),
-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
+the ``pre_verify`` plugin hook (after code edits, or on any turn when configured), and the kanban worker terminal-tool guard.
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -21,6 +21,10 @@ from typing import Any, Dict, List, Optional
 from agent.message_metadata import append_message
 
 logger = logging.getLogger("agent.conversation_loop")
+
+# Marks the answer a ``pre_verify`` hook sent back: hidden from user transcripts, made visible
+# again only if the budget fallback publishes it (``turn_finalizer._store_rewrite_on_tail``).
+PRE_VERIFY_WITHHELD = "_pre_verify_withheld"
 
 
 @dataclass
@@ -52,15 +56,18 @@ def _verify_on_stop_nudge(agent) -> Optional[str]:
 
 
 def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
-    """After code edits a registered ``pre_verify`` hook may keep the agent going one
-    more turn; no default continuation cost."""
+    """After code edits (or on any turn, with ``agent.pre_verify_on_readonly_turns``) a registered
+    ``pre_verify`` hook may keep the agent going one more turn; no default continuation cost."""
     _edited = sorted(getattr(agent, "_turn_file_mutation_paths", set()) or [])
     try:
-        from agent.verify_hooks import max_verify_nudges
+        from agent.verify_hooks import max_verify_nudges, pre_verify_on_readonly_turns
         from hermes_cli.lifecycle import has_hook
         from hermes_cli.plugins import get_pre_verify_continue_message
 
-        if _edited and has_hook("pre_verify") and attempt < max_verify_nudges():
+        if (
+            (_edited or pre_verify_on_readonly_turns())
+            and has_hook("pre_verify") and attempt < max_verify_nudges()
+        ):
             # Posture is fixed for the session — resolve once + cache.
             coding = getattr(agent, "_resolved_is_coding", None)
             if coding is None:
@@ -118,11 +125,14 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
             + body)
 
 
-def _append_interim_answer(agent, final_msg, messages, conversation_history, flush_fail_msg: str) -> None:
-    """Real content: persist and emit as interim so the user sees the attempted answer;
-    only the nudge is flagged synthetic (#65919). A held turn's answer (typed hidden) is not shown
-    and flushes with the turn instead, so a budget fallback can still publish it as the rewrite."""
-    agent._emit_interim_assistant_message(final_msg)
+def _append_interim_answer(
+    agent, final_msg, messages, conversation_history, flush_fail_msg: str, *, surface: bool = True,
+) -> None:
+    """Real content: persist and, with ``surface``, emit as interim so the user sees the attempted
+    answer; only the nudge is flagged synthetic (#65919). A held turn's answer (typed hidden) is not
+    shown and flushes with the turn instead, so a budget fallback can still publish it as the rewrite."""
+    if surface:
+        agent._emit_interim_assistant_message(final_msg)
     append_message(messages, final_msg)
     if final_msg.get("display_kind") == "hidden":
         return
@@ -210,8 +220,14 @@ def apply_stop_gates(
     if _verify_nudge2:
         agent._pre_verify_nudges = _attempt + 1
         final_msg["finish_reason"] = "verify_hook_continue"
+        # A hook that sent the answer back has judged it unfinished: the model keeps it in history,
+        # no user surface shows it — no interim message, hidden in transcripts (hooks.md
+        # § pre_verify). It still backs the budget fallback, which makes it visible again.
+        final_msg["display_kind"] = "hidden"
+        final_msg[PRE_VERIFY_WITHHELD] = True
         _append_interim_answer(
-            agent, final_msg, messages, conversation_history, "pre_verify interim flush failed"
+            agent, final_msg, messages, conversation_history, "pre_verify interim flush failed",
+            surface=False,
         )
         verdict = _continue(_verify_nudge2, "_pre_verify_synthetic")
         logger.debug("pre_verify nudge issued (attempt %d)", agent._pre_verify_nudges)

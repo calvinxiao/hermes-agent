@@ -288,6 +288,24 @@ class TestGlobalAllowPrivateUrls:
         yield
         _reset_allow_private_cache()
 
+    def test_trusted_private_ip_hosts(self):
+        cfg = {"security": {"trusted_private_ip_hosts": ["Files.Example.", "*.example", "10.0.0.8", None]}}
+        with patch("hermes_cli.config.read_raw_config", return_value=cfg), _resolves_to("10.0.0.8"):
+            assert is_safe_url("https://files.example/ui")
+            assert _resolved_http_connect_ips("files.example", 443, "https") == ["10.0.0.8"]
+            assert not is_safe_url("http://files.example/")
+            assert not is_safe_url("https://sub.files.example/")
+            assert not is_safe_url("https://other.example/")
+            assert not is_safe_url("https://10.0.0.8/")
+            with _resolves_to("fd00::8"):
+                assert is_safe_url("https://files.example/")
+            with _resolves_to("10.0.0.8", "127.0.0.1"):
+                assert not is_safe_url("https://files.example/")
+            with _resolves_to("169.254.169.254"):
+                assert not is_safe_url("https://files.example/")
+                with pytest.raises(SSRFConnectionBlocked):
+                    _resolved_http_connect_ips("files.example", 443, "https")
+
     def test_default_is_false(self, monkeypatch):
         """Toggle defaults to False when no env var or config is set."""
         monkeypatch.delenv("HERMES_ALLOW_PRIVATE_URLS", raising=False)

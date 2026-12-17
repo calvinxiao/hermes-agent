@@ -1,3 +1,24 @@
+# AfterShip's plugins ship in their own image (AfterShip/hermes-plugins). This
+# build only installs their Python dependencies (far below); Agent Platform
+# copies the plugin code into $HERMES_HOME/plugins at deploy time. Bump this
+# only when a plugin's dependencies change. The plugins image holds /plugins/.
+#
+# The default is the Artifact Registry copy, which App Center builds pull. It
+# has to be published for every platform the build targets: `COPY --from` fails
+# when the architectures differ, and as of v0.2.4 the AR copy is amd64-only. The
+# release workflow and local arm64 builds override this arg with the same tag
+# from the multi-arch GHCR mirror:
+#   --build-arg HERMES_PLUGINS_IMAGE=ghcr.io/aftership/hermes-plugins:v0.5.3
+#
+# Declared before the first FROM and used as a stage base: BuildKit rejects
+# variable expansion in `COPY --from=${ARG}`, and this form also lets hadolint
+# resolve the source as an alias.
+ARG HERMES_PLUGINS_IMAGE=us-docker.pkg.dev/aftership-admin/services/hermes-plugins:v0.5.3
+# DL3006 wants a tag literal; the tag is in the ARG default above, which is
+# what a release bumps.
+# hadolint ignore=DL3006
+FROM ${HERMES_PLUGINS_IMAGE} AS hermes_plugins
+
 # Debian 13 still ships SQLite 3.46.1, which contains the upstream WAL-reset
 # corruption bug. Build a pinned shared library for the runtime image instead
 # of relying on a distro backport that trixie does not currently provide.
@@ -404,17 +425,62 @@ RUN mkdir -p /tmp/hermes-runtime && chmod 0700 /tmp/hermes-runtime
 # --link decouples this layer from parents for cache purposes; --chmod bakes
 # the final read-only permissions at copy time so we skip the separate
 # `chmod -R` pass that previously walked ~30k files across the venv +
-# node_modules + source (21s amd64 / 222s arm64 — #49113).  `a+rX,go-w`
-# gives the non-root hermes user read + traverse but no write; root retains
-# write so the build steps below don't need chmod u+w dances.
-COPY --link --chmod=a+rX,go-w . .
+# node_modules + source (21s amd64 / 222s arm64 — #49113).  The mode is the
+# octal form `0755` (rwxr-xr-x), not the symbolic `a+rX,go-w`: some BuildKit
+# versions reject symbolic --chmod modes outright (they accept only an octal
+# string between 0 and 07777).  `0755` gives the non-root hermes user read +
+# traverse but no write; root retains write so the build steps below don't
+# need chmod u+w dances.  Side effect: plain files also gain +x, which is
+# harmless inside the sealed /opt/hermes tree.
+COPY --link --chmod=0755 . .
+
+# ---------- AfterShip plugins ----------
+# AfterShip's plugins ship in their own image (AfterShip/hermes-plugins). Their
+# code is not baked in here: Agent Platform copies it into $HERMES_HOME/plugins
+# at deploy time, so a code-only plugin release needs no new agent image. This
+# image only carries their dependencies. No copy may remain under
+# /opt/hermes/plugins either: a bundled memory provider wins over a user one of
+# the same name, so a bundled hindsight would hide the deployed one.
+#
+# Only directories carrying a plugin.yaml count, and a name that already exists
+# in the bundled tree fails the build: the deployed copy would silently shadow
+# an upstream plugin. Each plugin's dependency declaration (pyproject.toml or
+# plugin.yaml) is read with pm's own read_python_declaration and installed into
+# the built venv by pm's pinned uv
+# (managed_environment(...).install_requirements, i.e. `uv pip install --python`).
+# This stage gets no `uv` on PATH and pm refuses to hand out its uv as an
+# application package, so the install goes through pm's environment API.
+# Installing before docker.build_agent lets the assembler bind the result.
+#
+# hermes_plugins is the stage declared at the top of this file from
+# HERMES_PLUGINS_IMAGE; the release workflow and local arm64 builds point it at
+# GHCR (see the top of file).
+COPY --from=hermes_plugins /plugins/ /opt/hermes-plugins/
+RUN set -eu; \
+    : > /tmp/aftership-plugins; \
+    for dir in /opt/hermes-plugins/*/; do \
+        [ -f "${dir}plugin.yaml" ] || continue; \
+        name="$(basename "${dir}")"; \
+        case "${name}" in \
+            hindsight) bundled="/opt/hermes/plugins/memory/${name}" ;; \
+            *) bundled="/opt/hermes/plugins/${name}" ;; \
+        esac; \
+        if [ -e "${bundled}" ]; then \
+            echo "hermes-plugins collides with the bundled plugin '${name}'" >&2; \
+            exit 1; \
+        fi; \
+        echo "${dir}" >> /tmp/aftership-plugins; \
+    done; \
+    cd /opt/hermes && /opt/hermes/.venv/bin/python -c 'import pathlib; from pm.environment import managed_environment; from pm.plugin_declarations import read_python_declaration; paths = pathlib.Path("/tmp/aftership-plugins").read_text().split(); reqs = [r for p in paths for r in read_python_declaration(pathlib.Path(p)).install_requirements]; print("aftership plugin requirements:", reqs); managed_environment(pathlib.Path("/opt/hermes/.venv"), explicit=True).install_requirements(reqs)'; \
+    rm -rf /opt/hermes-plugins /tmp/aftership-plugins
 
 # The shared assembler binds the prepared environment and frontend products.
 RUN /opt/hermes/.venv/bin/python -m docker.build_agent
 
 # Wire the exec shim and install-method stamp.  Files under /opt/hermes are
 # already root-owned (COPY, dep assembly, npm install all run as root) and
-# read-only for the hermes user (go-w from the --chmod above).
+# read-only for the hermes user (the 0755 --chmod above strips group/other
+# write).
 
 USER root
 RUN mkdir -p /opt/hermes/bin && \

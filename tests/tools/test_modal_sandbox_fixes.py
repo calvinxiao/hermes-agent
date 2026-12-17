@@ -407,3 +407,18 @@ class TestDockerHostBindApproval:
         res = A.check_execute_code_guard("import os", "vercel_sandbox",
                                          has_host_access=True)
         assert res["approved"] is True
+
+    def test_gke_sandbox_skips_container_guards(self):
+        """gke_sandbox runs inside a remote pod with no host bind, so it skips the guards even
+        when the plugin registry has not been consulted (the backend name is listed explicitly)."""
+        import approval.gate as A
+        assert A._should_skip_container_guards("gke_sandbox") is True
+        assert A._should_skip_container_guards("gke_sandbox", has_host_access=True) is True
+
+    def test_execute_code_gke_sandbox_always_skips(self, monkeypatch):
+        """The execute_code guard must not prompt for a gke_sandbox backend."""
+        import approval.gate as A
+        monkeypatch.setenv("HERMES_EXEC_ASK", "1")
+        res = A.check_execute_code_guard("import os", "gke_sandbox",
+                                         has_host_access=True)
+        assert res["approved"] is True

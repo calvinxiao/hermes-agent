@@ -129,8 +129,8 @@ def _fake_fetch(runs, own=_OWN, attempt1="cancelled"):
     return fetch, calls
 
 
-def _run_main(monkeypatch, capsys, needs, argv, fetch, run_id=1):
-    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+def _run_main(monkeypatch, capsys, needs, argv, fetch, run_id=1, repository="o/r"):
+    monkeypatch.setenv("GITHUB_REPOSITORY", repository)
     monkeypatch.setenv("GITHUB_RUN_ID", str(run_id))
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(json.dumps(needs)))
@@ -293,7 +293,10 @@ def test_two_cancelled_duplicates_cannot_vouch_for_each_other(monkeypatch, capsy
 def test_real_failures_never_consult_the_api(monkeypatch, capsys, needs):
     def fetch(path):
         raise AssertionError(f"unexpected API call {path}")
-    code, out = _run_main(monkeypatch, capsys, needs, ["--allow-superseded"], fetch)
+    # AfterShip fork (FORK.md intent #20): outside upstream the missing ``tests`` lane is an allowed
+    # skip, which would leave only the cancellation; the missing-lane failure is upstream's case.
+    code, out = _run_main(monkeypatch, capsys, needs, ["--allow-superseded"], fetch,
+                          repository=required_results.UPSTREAM_REPOSITORY)
     assert code == 1
     assert "::error::" in out
 
@@ -352,3 +355,42 @@ def test_gate_scripts_run_from_the_gate_jobs_sparse_checkout(tmp_path):
     report = subprocess.run([sys.executable, "-I", "-S", "scripts/ci/timings_report.py", "--help"], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=60, check=False)
     assert report.returncode == 0, report.stderr
+
+
+@pytest.mark.parametrize("lane,jobs", [
+    ("python", ("tests", "tests-os")),
+    ("e2e_desktop_update", ("e2e-desktop-update",)),
+])
+def test_fork_tolerates_skipped_upstream_only_lanes(lane, jobs):
+    # AfterShip fork (FORK.md intent #20): these lanes skip outside upstream.
+    needs = {"detect": {"result": "success", "outputs": {lane: "true"}}}
+    needs.update({job: {"result": "skipped"} for job in jobs})
+    assert evaluate_gate(needs)["failed"] == sorted(jobs)
+    fork = evaluate_gate(needs, upstream=False)
+    assert fork["ok"] and fork["allowed_skips"] == sorted(jobs)
+    # A lane that does run must still pass, and release mode stays strict.
+    needs[jobs[0]] = {"result": "failure"}
+    assert evaluate_gate(needs, upstream=False)["failed"] == [jobs[0]]
+    needs[jobs[0]] = {"result": "skipped"}
+    assert not evaluate_gate(needs, release=True, upstream=False)["ok"]
+
+
+def test_fork_does_not_relax_remote_backends():
+    needs = {"detect": {"result": "success", "outputs": {"remote_backends": "true"}},
+             "remote-backends": {"result": "skipped"}}
+    assert evaluate_gate(needs, upstream=False)["failed"] == ["remote-backends"]
+
+
+@pytest.mark.parametrize("repository,code", [
+    ("NousResearch/hermes-agent", 1), ("AfterShip/hermes-agent", 0), (None, 1),
+])
+def test_cli_reads_the_repository(tmp_path, repository, code):
+    needs = {"detect": {"result": "success", "outputs": {"python": "true"}},
+             "tests": {"result": "skipped"}, "tests-os": {"result": "skipped"}}
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_REPOSITORY"}
+    env["GITHUB_OUTPUT"] = str(tmp_path / "out.txt")
+    if repository:
+        env["GITHUB_REPOSITORY"] = repository
+    child = subprocess.run([sys.executable, str(SCRIPT)], input=json.dumps(needs),
+                           capture_output=True, text=True, timeout=30, env=env, check=False)
+    assert child.returncode == code, child.stdout + child.stderr

@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- AfterShip fork patch set: FORK.md intent #24 (bundled backend plugin requirements in each generation)
 """Package definitions for the tools hermes manages. Versions and hashes
 live in pm/lock.json (written by `pm lock`), never here."""
 
@@ -942,6 +943,11 @@ class Venv(StatePackage):
         from pm.workspace import build_member_dirs, members_stamp
 
         h.update(members_stamp(build_member_dirs(extras) if plugin_dirs is None else plugin_dirs).encode())
+        # Bundled backends ride every generation without being members, so a changed
+        # plugins image must re-sync even when the core lock and extras did not move.
+        from pm.plugin_declarations import bundled_backend_requirements
+
+        h.update(json.dumps(list(bundled_backend_requirements(self.project_root()))).encode())
         return h.hexdigest()
 
     def apply(self, extras: list[str], *, plugin_dirs=None, repair: bool = False, explicit: bool = False,
@@ -994,6 +1000,13 @@ class Venv(StatePackage):
             lock_and_sync(members, extras, root=generation / "workspace",
                           seed_lock=seed, frozen=repair or not members, replay=replay,
                           source=project, environment=environment, upgrade=upgrade)
+            # Bundled backends are auto-loaded but never selected, so they are not
+            # members: their dependencies would otherwise exist only in the sealed
+            # image venv a generation replaces (agent-platform: gke_sandbox lost
+            # k8s-agent-sandbox and every command failed to import its backend).
+            from pm.plugin_declarations import bundled_backend_requirements
+
+            environment.install_requirements(bundled_backend_requirements(project))
             resolved_lock = generation / "workspace" / "uv.lock"
             if replay is None:
                 # What core's lock held for this build: the next one moves only the pins core moves.

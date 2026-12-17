@@ -6,13 +6,14 @@ init_session() failure handling, and the CWD marker contract.
 
 import os
 import shutil
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
 
 from terminal_backends import sudo as terminal_tool_sudo
-from terminal_backends.environment import BaseEnvironment
-from terminal_backends.environment_output import _BoundedOutputCollector
+from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
+from terminal_backends.environment_output import _BoundedOutputCollector, _ThreadedProcessHandle
 
 
 class _TestableEnv(BaseEnvironment):
@@ -303,14 +304,38 @@ class TestExtractCwdFromOutput:
 
 
 class TestEmbedStdinHeredoc:
+    def test_heredoc_format(self):
+        result = BaseEnvironment._embed_stdin_heredoc("cat", "hello world")
+
+        # Upstream (0.21.7) groups the command and trims the heredoc's final newline; the fork
+        # keeps the delimiter double-quoted (FORK.md intent #4).
+        assert result.startswith('{\ncat\n} << "HERMES_STDIN_')
+        assert "hello world" in result
+        assert "HERMES_STDIN_" in result
+
+    def test_quoted_delimiter_keeps_the_body_literal(self, tmp_path):
+        """The delimiter is quoted, so the body is not expanded: ``$VAR``, backticks and
+        ``$(...)`` must reach the command verbatim. Only a bare delimiter expands, and
+        switching to one would silently rewrite whatever the agent pipes in."""
+        payload = "A $HOME B `id` C $(id) D \\ E F 'q' G"
+        dest = tmp_path / "out.txt"
+        heredoc = BaseEnvironment._embed_stdin_heredoc(f"cat > {dest}", payload)
+        # Same wrapping the SDK path applies in _wrap_command_script.
+        script = "eval '" + heredoc.replace("'", "'\\''") + "'"
+
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+        assert proc.returncode == 0, proc.stderr
+        # Byte-exact since upstream 0.21.7 (no trailing newline added).
+        assert dest.read_text() == payload
 
     def test_unique_delimiter_each_call(self):
         r1 = BaseEnvironment._embed_stdin_heredoc("cat", "data")
         r2 = BaseEnvironment._embed_stdin_heredoc("cat", "data")
 
         # Extract delimiters
-        d1 = r1.split("'")[1]
-        d2 = r2.split("'")[1]
+        d1 = r1.split('"')[1]
+        d2 = r2.split('"')[1]
         assert d1 != d2  # UUID-based, should be unique
 
     def test_compound_command_receives_stdin_as_a_group(self):
@@ -459,3 +484,52 @@ class TestSanitizeTaskIdForPath:
         )
         target.mkdir(parents=True)
         assert target.is_dir()
+
+
+# ---------------------------------------------------------------------------
+# Error propagation out of _ThreadedProcessHandle
+# ---------------------------------------------------------------------------
+
+class TestThreadedHandleErrorPropagation:
+    """SDK backends park exec_fn exceptions; only connection-class ones escape.
+
+    A worker thread cannot raise into its caller, so a dead backend used to
+    reach the model as ``returncode=1`` with empty output — indistinguishable
+    from a command that genuinely failed, and terminal_tool never evicted the
+    broken environment.
+    """
+
+    @staticmethod
+    def _env(monkeypatch):
+        monkeypatch.setattr("terminal_backends.environment.is_interrupted", lambda: False)
+        return _TestableEnv()
+
+    def test_connection_error_is_reraised(self, monkeypatch):
+        env = self._env(monkeypatch)
+
+        def exec_fn():
+            raise EnvironmentConnectionError(reason="backend gone")
+
+        with pytest.raises(EnvironmentConnectionError, match="backend gone"):
+            env._wait_for_process(_ThreadedProcessHandle(exec_fn), timeout=5)
+
+    def test_other_exceptions_stay_returncode_1(self, monkeypatch):
+        """SDK-level errors keep the historical degradation (Daytona relies on it)."""
+        env = self._env(monkeypatch)
+
+        def exec_fn():
+            raise RuntimeError("command blew up")
+
+        result = env._wait_for_process(_ThreadedProcessHandle(exec_fn), timeout=5)
+        assert result["returncode"] == 1
+        assert result["output"] == ""
+
+    def test_successful_exec_unaffected(self, monkeypatch):
+        env = self._env(monkeypatch)
+
+        def exec_fn():
+            return ("hello", 0)
+
+        result = env._wait_for_process(_ThreadedProcessHandle(exec_fn), timeout=5)
+        assert result["returncode"] == 0
+        assert "hello" in result["output"]

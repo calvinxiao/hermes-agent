@@ -904,11 +904,15 @@ gateway:
     tool_verbose: "{emoji} {tool}({keys})\n{args}"
     tool_preview: "{emoji} {tool}: \"{preview}\""
     tool_pending: "{emoji} {tool}..."
+    task_status_pending: "pending"
     task_status_running: "running"
     task_status_complete: "complete"
     task_status_error: "error"
+    task_status_cancelled: "cancelled"
     task_line: "- {title} - {status}"
     task_card_title: "Hermes is working"
+    plan_card_title: "Plan ({done}/{total})"
+    plan_item_cancelled: "{title} (cancelled)"
 
   pairing:
     validity_hour: "{hours} hour"

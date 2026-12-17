@@ -95,6 +95,29 @@ cannot override, via a system-level managed directory. See
 [Managed Scope](./managed-scope.md).
 :::
 
+## Logging
+
+Hermes keeps rotating local logs by default. To also emit Google Cloud
+Logging-compatible JSON to stderr, configure:
+
+```yaml
+logging:
+  format: gcp_json
+```
+
+For container deployments where the log collector owns retention, disable local
+files explicitly:
+
+```yaml
+logging:
+  format: gcp_json
+  file_enabled: false
+```
+
+`gcp_json` records include `time`, `severity`, and `message` fields recognized
+by Google Cloud Logging. The default `format` is `text` and `file_enabled` is
+`true`.
+
 ## Runtime Limits
 
 Long-running Hermes server surfaces (including the gateway and
@@ -1529,6 +1552,7 @@ agent:
   verify_on_stop: false        # true | false | "auto" (surface-aware: on for CLI/TUI/desktop, off for messaging)
   verify_guidance: true        # Append creative-UI / clean-diff guidance to the missing-evidence nudge
   max_verify_nudges: 3         # Cap on consecutive continue nudges per turn (built-in + pre_verify hooks)
+  pre_verify_on_readonly_turns: false  # Also fire pre_verify hooks on turns that edited no file
   coding_instructions: ""      # Standing project-wide coding rules appended to the coding brief
 ```
 
