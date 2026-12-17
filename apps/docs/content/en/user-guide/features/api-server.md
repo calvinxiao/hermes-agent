@@ -774,6 +774,19 @@ Rules: the header is honoured only on requests authenticated with `API_SERVER_KE
 
 Automatic recall follows the **transcript**: the memory provider is initialised once per session and kept across requests, so a continued session (`X-Hermes-Session-Id`, `previous_response_id`, or a declared `X-Hermes-Session-Key` conversation) receives the recall the provider prepared after the previous turn, exactly like a Telegram or Discord chat does. A request without any continuation starts a fresh session and, like the first turn of any new CLI session, has nothing queued yet. Idle sessions release their provider after the same idle TTL as the gateway agent cache (`agent.agent_cache.idle_ttl_secs`, default one hour).
 
+## Caller identity (`X-Hermes-User-Email`, `X-Hermes-User-Id`)
+
+A trusted relay (an MCP server fronting Hermes for employees) names the person behind a
+`/v1/chat/completions` turn with `X-Hermes-User-Email` and, optionally, `X-Hermes-User-Id`.
+The turn then runs as that person: the email is the session source's `user_id` and `user_name`,
+so it is the `sender_id` plugins see (the Langfuse trace user with `end_user_attribution`), and the
+id is its `user_id_alt`. Each turn uses its own headers; the session row's `user_id` keeps the
+first caller. Without `X-Hermes-User-Email` the turn stays `api`.
+
+Rules: honoured only on requests authenticated with `API_SERVER_KEY` (without it any client
+could claim any identity, so the headers are ignored); a malformed email or id gets `400`. The
+headers attribute the turn; they grant nothing.
+
 ## System Prompt Handling
 
 When a frontend sends a `system` message (Chat Completions) or `instructions` field (Responses API), hermes-agent **layers it on top** of its core system prompt. Your agent keeps all its tools, memory, and skills — the frontend's system prompt adds extra instructions.

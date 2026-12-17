@@ -30,6 +30,8 @@ _SETTING_KEYS = ('ephemeral_system_prompt', 'requested_model', 'requested_provid
                  'requested_runtime', 'route_source', 'room_dispatch', 'room_execution_policy',
                  'session_history_delivery')
 _OWNER_SCOPE_RE = re.compile(r'[0-9a-f]{64}')
+# The ``SessionSource`` identity fields an API turn's ``caller`` may set (the relay's employee headers).
+_CALLER_KEYS = ('user_id', 'user_name', 'user_id_alt')
 
 
 class AdmissionQueued(AuthorityRefusal):
@@ -61,13 +63,14 @@ def check_api_turn(authority, ref, payload):
         # 'browser_control' is accepted and ignored: admissions persisted while the removed
         # browser-extension control existed may carry it and must still recover.
         if (set(data) - {'history', 'settings', 'turn_author', 'media', 'run_owner_scope', 'browser_control',
-                         'relay_metadata', 'resume_unanswered', 'durable_approvals'}
+                         'relay_metadata', 'resume_unanswered', 'durable_approvals', 'caller'}
                 or data.get('resume_unanswered', True) is not True
                 or data.get('durable_approvals', True) is not True
                 or not {'history', 'settings'} <= set(data)
                 or not isinstance(data.get('relay_metadata', {}), dict)
                 or (data['history'] is not None and not isinstance(data['history'], list))
-                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))):
+                or ('run_owner_scope' in data and not _valid_owner_scope(data['run_owner_scope']))
+                or ('caller' in data and not _valid_caller(data['caller']))):
             raise AuthorityRefusal('invalid_params')
         if set(data['settings']) - set(_SETTING_KEYS):
             raise AuthorityRefusal('invalid_params')
@@ -78,6 +81,19 @@ def check_api_turn(authority, ref, payload):
 
 def _valid_owner_scope(value):
     return isinstance(value, str) and _OWNER_SCOPE_RE.fullmatch(value) is not None
+
+
+def _valid_caller(value):
+    return (isinstance(value, dict) and set(value) <= set(_CALLER_KEYS) and isinstance(value.get('user_id'), str)
+            and all(isinstance(item, str) and item for item in value.values()))
+
+
+def api_caller_source(source, caller):
+    """*source* as the employee the authenticated API edge named for this turn (``caller``), else unchanged."""
+    if not caller:
+        return source
+    from dataclasses import replace
+    return replace(source, **{key: caller.get(key) for key in _CALLER_KEYS})
 
 
 def api_session_vars():
@@ -189,6 +205,9 @@ def admit_api_steps(adapter, **kwargs):
         if author is None:
             raise AuthorityRefusal('invalid_params')
         payload['api_turn_v1']['turn_author'] = author
+    if kwargs.get('api_caller'):
+        # Part of the exact-retry identity: a retry under another employee is a different request.
+        payload['api_turn_v1']['caller'] = dict(kwargs['api_caller'])
     if kwargs.get('resume_unanswered_turn'):
         # The session-chat door's one policy-gated re-run (#115325): its failed attempt left this text as
         # the transcript's unanswered tail, which the turn adopts instead of appending it again.
@@ -233,7 +252,8 @@ def _admit_api_payload(authority, adapter, sid, request_id, payload, settings, d
         from gateway.session_contract import SessionRef
         return authority, SessionRef(authority.profile_id, sid), admission_row(row)
     ref = yield from bind_api_steps(authority, sid, hosted_dispatch=kwargs.get("room_dispatch"), declared_key=declared_key,
-                                    caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'))
+                                    caller_key=kwargs.get('gateway_session_key'), walked_from=kwargs.get('walked_from'),
+                                    caller=kwargs.get('api_caller'))
     check_api_turn(authority, ref, payload)
     # In the admission's own off-loop transaction: one target per request id (an Idempotency-Key; a
     # deleted session's tombstone still spends a client key), and the session's settings for its later
@@ -535,6 +555,9 @@ def prepare_api_execution(authority, ref, payload):
         content = restore_api_images(content, data.get('media') or [])
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
+            # A request without the caller headers runs as ``api`` even on a session an employee started;
+            # an internal (payload-less) turn keeps the session's own source.
+            'caller': (data.get('caller') or {'user_id': 'api'}) if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered')),
             'durable_approvals': bool(data and data.get('durable_approvals')),

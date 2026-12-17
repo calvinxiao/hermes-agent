@@ -949,6 +949,12 @@ class OpenAICompatRoutesMixin:
             session_id, lookup_error = await self._implicit_chat_session(request, session_id)
             if lookup_error is not None:
                 return lookup_error
+        api_caller = None
+        if self._api_key:  # ty: ignore[missing-attribute]  # APIServerAdapter mixin
+            from gateway.platforms.api_server import _request_api_caller
+            api_caller, caller_error = _request_api_caller(request)
+            if caller_error is not None:
+                return _invalid_request(caller_error)
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
         model_name = body.get("model", self._model_name)
         created = int(time.time())
@@ -965,7 +971,7 @@ class OpenAICompatRoutesMixin:
             user_message=user_message, conversation_history=history,
             ephemeral_system_prompt=system_prompt, session_id=session_id,
             gateway_session_key=gateway_session_key, **agent_overrides, route=route,
-            relay_metadata=relay_metadata,
+            relay_metadata=relay_metadata, api_caller=api_caller,
             # #98619: only an explicitly provided X-Hermes-Session-Id is wake-capable (the
             # header is 403-gated on API_SERVER_KEY, so the wake self-post can authenticate
             # and the client can resume the session by sending it again). A fingerprint-derived

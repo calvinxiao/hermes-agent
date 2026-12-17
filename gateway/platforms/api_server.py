@@ -549,6 +549,29 @@ def _session_chat_user_message(body: dict[str, Any], *, param: str = "message") 
         return None, _multimodal_validation_error(exc, param=param)
 
 
+_CALLER_EMAIL_RE = re.compile(r"[^\s@<>\x00-\x1f\x7f]{1,128}@[^\s@<>\x00-\x1f\x7f]{1,128}")
+_CALLER_ID_RE = re.compile(r"[A-Za-z0-9._:@-]{1,128}")
+
+
+def _request_api_caller(request: Any) -> tuple[Optional[dict[str, str]], Optional[str]]:
+    """``(caller, error)`` from the ``X-Hermes-User-Email`` / ``X-Hermes-User-Id`` headers a trusted relay
+    sends for the employee behind the turn. The email becomes the session's ``user_id`` and ``user_name``
+    and the account id its ``user_id_alt``. ``(None, None)`` without the email header: the turn stays ``api``.
+    Only call it behind ``API_SERVER_KEY``; without the key any client could claim any identity."""
+    email = request.headers.get("X-Hermes-User-Email", "").strip()
+    account = request.headers.get("X-Hermes-User-Id", "").strip()
+    if not email:
+        return None, None
+    if not _CALLER_EMAIL_RE.fullmatch(email):
+        return None, "Invalid X-Hermes-User-Email"
+    caller = {"user_id": email, "user_name": email}
+    if account:
+        if not _CALLER_ID_RE.fullmatch(account):
+            return None, "Invalid X-Hermes-User-Id"
+        caller["user_id_alt"] = account
+    return caller, None
+
+
 def _request_turn_author(body: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Normalized body ``author``, None when absent or null, ValueError when not an object. It only labels memory."""
     raw = body.get("author")
@@ -3546,6 +3569,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         confirmed_runtime_lock: bool = False, bind_declared_conversation: bool = False,
         request_id: Optional[str] = None, history_from_session: bool = False, run_owner_scope=None,
         session_history_delivery: str = "", turn_author: Optional[dict[str, Any]] = None,
+        api_caller: Optional[dict[str, str]] = None,
         relay_metadata: Optional[dict[str, Any]] = None, notification_category: str = "result",
         resume_unanswered_turn: bool = False, approval_notify_callback=None,
         approval_session_key: Optional[str] = None, walked_from: Optional[str] = None, stop_on_cancel=False) -> tuple:
@@ -3577,7 +3601,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 route_source=route_source, confirmed_runtime_lock=confirmed_runtime_lock,
                 bind_declared_conversation=bind_declared_conversation, request_id=request_id, run_owner_scope=run_owner_scope,
                 history_from_session=history_from_session, session_history_delivery=session_history_delivery,
-                turn_author=turn_author, resume_unanswered_turn=resume_unanswered_turn, relay_metadata=relay_metadata,
+                turn_author=turn_author, api_caller=api_caller, resume_unanswered_turn=resume_unanswered_turn,
+                relay_metadata=relay_metadata,
                 approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key, stop_on_cancel=stop_on_cancel)
         loop = asyncio.get_running_loop()
         # ContextVars do not follow run_in_executor threads: capture here, re-enter in _run().

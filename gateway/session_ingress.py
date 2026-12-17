@@ -393,6 +393,9 @@ async def _execute_claimed(authority, ref, row):
                 # Committed media resolves under the owning profile's home, like admission did.
                 prepared = prepare_api_execution(authority, ref, row['payload'])
                 api_execution.set(prepared)
+                # The binding keeps the session's first caller; each turn runs as its own.
+                from gateway.session_api_turn import api_caller_source
+                event.source = api_caller_source(event.source, prepared['caller'])
                 if isinstance(event.text, list):
                     # The durable transcript keeps the committed media references (the same
                     # ``[Image attached ...]`` hints native transports persist), not only the caption.
